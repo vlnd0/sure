@@ -2,50 +2,15 @@ require "test_helper"
 require "support/bitcoin_wallet_test_helper"
 
 class BitcoinWalletAccount::SyncLifecycleTest < ActiveSupport::TestCase
+  include ActiveJob::TestHelper
   include BitcoinWalletTestHelper
 
   setup do
-    @account = accounts(:crypto)
-    @account.entries.destroy_all
-    @account.holdings.destroy_all
-    @account.balances.destroy_all
-    @account.update!(cash_balance: 100, balance: 100)
     @wallet = build_bitcoin_wallet(status: :preview, balance_sats: 20_000_000, last_synced_at: Time.current)
     manual_bitcoin_source(@wallet)
     @provider = FakeProvider.new
     @provider.fund(RECEIVE, 30_000_000)
     Provider::MempoolSpace.stubs(:new).returns(@provider)
-  end
-
-  test "the connection waits for both wallet read and account materialization" do
-    @wallet.connect!
-    parent = @wallet.onchain_wallet_item.syncs.create!
-    parent.perform
-    child = parent.children.find_by!(syncable: @wallet)
-    assert parent.reload.syncing?
-    child.perform
-    account_sync = child.children.find_by!(syncable: @account)
-    assert child.reload.syncing?
-    assert parent.reload.syncing?
-    assert_equal 100, @account.reload.cash_balance
-    SyncJob.perform_now(account_sync)
-    assert child.reload.completed?
-    assert parent.reload.completed?
-    assert_equal 3100, @account.reload.balance
-  end
-
-  test "a failed wallet read fails its parent and retains the published account" do
-    @wallet.connect!
-    before = @account.reload.balance
-    parent = @wallet.onchain_wallet_item.syncs.create!
-    parent.perform
-    child = parent.children.find_by!(syncable: @wallet)
-    @provider.stubs(:get_address).raises(ArgumentError, "Incomplete address response")
-    child.perform
-    assert child.reload.failed?
-    assert parent.reload.failed?
-    assert @wallet.reload.status_failed?
-    assert_equal before, @account.reload.balance
   end
 
   test "discovery checkpoints are child syncs and keep the root incomplete" do
@@ -60,17 +25,96 @@ class BitcoinWalletAccount::SyncLifecycleTest < ActiveSupport::TestCase
     assert @wallet.reload.status_preview?
   end
 
-  test "transient retries remain in the same sync tree" do
-    @provider.stubs(:tip_hash).returns("old", "changed", "stable", "stable")
+  test "a continuation reconciles a deposit missed by an earlier discovery checkpoint" do
+    @wallet.bitcoin_wallet_sources.destroy_all
+    source = @wallet.bitcoin_wallet_sources.create!(kind: "bip84", extended_public_key: ZPUB, receive_address: RECEIVE)
+    stub_const(BitcoinWalletAccount::Discovery, :MAX_ADDRESSES, 22) do
+      @provider.blocks = { "old" => { "height" => 100 }, "new" => { "height" => 101, "previousblockhash" => "old", "tx_count" => 1 } }
+      @provider.block_transactions["new"] = [ bitcoin_transaction(outputs: [ [ CHANGE, 100 ] ]) ]
+      @provider.stubs(:tip_hash).returns("old", "new")
+      parent = @wallet.syncs.create!
+      parent.perform
+      assert_equal "old", source.reload.discovery.fetch("tip_hash")
+      assert_includes @provider.reads, CHANGE
+      @provider.fund(CHANGE, 100)
+      sync = parent.children.find_by!(syncable: @wallet)
+      assert_equal 20_000_000, @wallet.reload.balance_sats
+
+      sync.perform
+      sync.children.find_by!(syncable: @wallet).perform
+      assert_equal 30_000_100, @wallet.reload.balance_sats
+      assert parent.reload.completed?
+      assert_equal 101, @wallet.baseline_block_height
+    end
+  end
+
+  test "a continuation rereads unused addresses from earlier discovery jobs at the same tip" do
+    @wallet.bitcoin_wallet_sources.destroy_all
+    source = @wallet.bitcoin_wallet_sources.create!(kind: "bip84", extended_public_key: ZPUB, receive_address: RECEIVE)
+    pending_address = source.public_key.address(0, 1)
+    @provider.fund(source.public_key.address(0, 2), 100)
+
+    stub_const(BitcoinWalletAccount::Discovery, :MAX_ADDRESSES, 22) do
+      parent = @wallet.syncs.create!
+      parent.perform
+      assert_includes @provider.reads, pending_address
+      assert_equal 20_000_000, @wallet.reload.balance_sats
+      pending = bitcoin_transaction(confirmed: false, outputs: [ [ pending_address, 200 ] ])
+      @provider.transactions[pending_address] = [ pending ]
+
+      parent.children.find_by!(syncable: @wallet).perform
+
+      assert parent.reload.completed?
+      assert_equal 30_000_300, @wallet.reload.balance_sats
+      assert @wallet.bitcoin_wallet_addresses.find_by!(address: pending_address).used?
+    end
+  end
+
+  test "a reorg queues a delayed retry in the same sync tree" do
+    @provider.blocks = { "old" => { "height" => 100 },
+      "reorg" => { "height" => 101, "previousblockhash" => "different" } }
+    @provider.stubs(:tip_hash).returns("old", "reorg", "reorg", "reorg")
+    freeze_time do
+      parent = @wallet.sync_later
+      perform_enqueued_jobs(only: SyncJob, at: Time.current)
+
+      assert parent.reload.syncing?
+      retry_sync = parent.children.find_by!(syncable: @wallet)
+      assert_equal 1, retry_sync.sync_stats.fetch("read_attempt")
+      assert @wallet.reload.status_preview?
+      assert_equal 20_000_000, @wallet.balance_sats
+      assert_nil @wallet.last_error
+      assert_enqueued_with(job: SyncJob, args: [ retry_sync ], at: 1.second.from_now)
+
+      travel 1.second
+      perform_enqueued_jobs(only: SyncJob, at: Time.current)
+      assert retry_sync.reload.completed?
+      assert parent.reload.completed?
+      assert @wallet.reload.status_preview?
+      assert_equal 30_000_000, @wallet.balance_sats
+    end
+  end
+
+  test "an explorer rate limit is retried after a minute" do
+    @provider.stubs(:get_address).raises(Provider::MempoolSpace::RateLimitError)
+    SyncJob.expects(:set).with(wait: 1.minute).returns(stub(perform_later: true))
     parent = @wallet.syncs.create!
     parent.perform
     assert parent.reload.syncing?
-    retry_sync = parent.children.find_by!(syncable: @wallet)
-    assert_equal 1, retry_sync.sync_stats.fetch("read_attempt")
-    retry_sync.perform
-    assert retry_sync.reload.completed?
-    assert parent.reload.completed?
-    assert @wallet.reload.status_preview?
+    refute @wallet.reload.status_failed?
+  end
+
+  test "a transient error that outlasts its retries fails the wallet" do
+    @provider.stubs(:tip_hash).returns(*%w[a b c d e f])
+    sync = @wallet.syncs.create!
+    sync.perform
+    2.times do
+      sync = sync.children.find_by!(syncable: @wallet)
+      sync.perform
+    end
+    assert sync.reload.failed?
+    assert @wallet.reload.status_failed?
+    assert_equal "BitcoinWalletAccount::Snapshot::ChangedTip", @wallet.last_error
   end
 
   test "independent wallet parents cannot borrow each other's pending read" do
@@ -82,6 +126,25 @@ class BitcoinWalletAccount::SyncLifecycleTest < ActiveSupport::TestCase
     assert_equal first.id, one.parent_id
     assert_equal second.id, two.parent_id
     assert_equal two.id, @wallet.sync_later(parent_sync: second).id
+  end
+
+  test "a request without a parent does not borrow a parent's pending read" do
+    parent = @wallet.onchain_wallet_item.syncs.create!
+    owned = @wallet.sync_later(parent_sync: parent)
+    own = @wallet.sync_later
+    refute_equal owned.id, own.id
+    assert_nil own.parent_id
+    assert_equal own.id, @wallet.sync_later.id
+  end
+
+  test "a parent does not adopt a pending read queued without one" do
+    own = @wallet.sync_later
+    parent = @wallet.onchain_wallet_item.syncs.create!
+    owned = @wallet.sync_later(parent_sync: parent)
+    refute_equal own.id, owned.id
+    parent.request_cancel!
+    assert owned.reload.stale?
+    assert own.reload.pending?
   end
 
   test "source changes during a running wallet sync receive a follow-up read" do
@@ -114,6 +177,30 @@ class BitcoinWalletAccount::SyncLifecycleTest < ActiveSupport::TestCase
     other&.close
   end
 
+  test "a sync waiting on another read backs off and reuses its result" do
+    config = ActiveRecord::Base.connection_pool.db_config.configuration_hash
+    key = Digest::SHA256.digest("bitcoin-wallet-sync:#{@wallet.id}").unpack1("q>")
+    other = PG.connect(dbname: config[:database], host: config[:host], port: config[:port],
+      user: config[:username] || config[:user], password: config[:password])
+    other.exec("SELECT pg_advisory_lock(#{key})")
+    parent = @wallet.syncs.create!
+    parent.perform
+    waiting = parent.children.find_by!(syncable: @wallet)
+    assert_equal 1, waiting.sync_stats.fetch("lock_waits")
+    waiting.perform
+    waiting = waiting.children.find_by!(syncable: @wallet)
+    assert_equal 2, waiting.sync_stats.fetch("lock_waits")
+    other.close
+    other = nil
+
+    @wallet.update!(last_synced_at: Time.current)
+    waiting.perform
+    assert_empty @provider.reads
+    assert parent.reload.completed?
+  ensure
+    other&.close
+  end
+
   test "cancellation stops a queued wallet read" do
     parent = @wallet.syncs.create!
     parent.request_cancel!
@@ -121,84 +208,5 @@ class BitcoinWalletAccount::SyncLifecycleTest < ActiveSupport::TestCase
     parent.perform
     assert parent.reload.stale?
     assert_equal 20_000_000, @wallet.reload.balance_sats
-  end
-
-  test "wallet and account child jobs use the same family date across midnight" do
-    @wallet.family.update!(timezone: "Pacific/Auckland")
-    travel_to Time.utc(2026, 9, 27, 16) do
-      Time.use_zone("Pacific/Auckland") do
-        @wallet.security.prices.find_or_create_by!(date: Date.current) do |price|
-          price.price = 10_000
-          price.currency = "USD"
-        end
-        @wallet.connect!
-      end
-      parent = @wallet.syncs.create!
-      SyncJob.perform_now(parent)
-      child = parent.children.find_by!(syncable: @account)
-      SyncJob.perform_now(child)
-      assert parent.reload.completed?
-      assert_equal 3100, @account.reload.balance
-      assert_equal Date.new(2026, 9, 28), @account.balances.order(date: :desc).first.date
-    end
-  end
-
-  test "a baseline transaction returning after a reorg has no false market flow" do
-    @wallet.connect!
-    @wallet.update!(baseline_block_height: 100)
-    tx = bitcoin_transaction(id: "f" * 64, outputs: [ [ RECEIVE, 20_000_000 ] ])
-    @wallet.bitcoin_wallet_transactions.create!(txid: tx.fetch("txid"), amount_sats: 20_000_000,
-      baseline: true, confirmed: true, block_height: 100, occurred_at: Time.current)
-    travel 1.day do
-      @provider.fund(RECEIVE, 0)
-      BitcoinWalletAccount::Syncer.new(@wallet, provider: @provider).perform
-      assert_equal 100, @account.reload.balance
-      assert_equal 0, @account.balances.find_by!(date: Date.current).net_market_flows
-    end
-    travel 2.days do
-      @provider.fund(RECEIVE, 20_000_000)
-      @provider.transactions[RECEIVE] = [ tx ]
-      BitcoinWalletAccount::Syncer.new(@wallet, provider: @provider).perform
-      assert_equal 2100, @account.reload.balance
-      assert_equal 0, @account.balances.find_by!(date: Date.current).net_market_flows
-      assert_equal 0, @account.balances.find_by!(date: Date.current.prev_day).net_market_flows
-      assert_empty @account.entries.where(source: "bitcoin_wallet")
-    end
-  end
-
-  test "RBF across dates corrects prior holdings without false gains" do
-    @wallet.connect!
-    travel 1.day do
-      @provider.fund(RECEIVE, 20_000_000)
-      @provider.transactions[RECEIVE] = [ bitcoin_transaction(id: "c" * 64, confirmed: false, outputs: [ [ RECEIVE, 1000 ] ]) ]
-      BitcoinWalletAccount::Syncer.new(@wallet, provider: @provider).perform
-    end
-    travel 2.days do
-      @provider.transactions[RECEIVE] = [ bitcoin_transaction(id: "d" * 64, confirmed: false, outputs: [ [ RECEIVE, 2000 ] ]) ]
-      BitcoinWalletAccount::Syncer.new(@wallet, provider: @provider).perform
-      assert_equal BigDecimal("0.20002"), @wallet.reload.quantity
-      assert_equal 0, @account.balances.find_by!(date: Date.current).net_market_flows
-      assert_equal 0, @account.balances.find_by!(date: Date.current.prev_day).net_market_flows
-      assert_equal 1, @account.entries.where(source: "bitcoin_wallet").count
-    end
-  end
-
-  test "source changes reconcile coverage without changing cash or creating income" do
-    @wallet.connect!
-    @wallet.bitcoin_wallet_sources.create!(kind: "address", receive_address: CHANGE)
-    @wallet.sources_changed!
-    @provider.fund(RECEIVE, 20_000_000)
-    @provider.fund(CHANGE, 10_000_000)
-    BitcoinWalletAccount::Syncer.new(@wallet, provider: @provider).perform
-    assert_equal BigDecimal("0.3"), @wallet.reload.quantity
-    assert_equal 100, @account.reload.cash_balance
-    assert_equal 0, @account.balances.find_by!(date: Date.current).net_market_flows
-    @wallet.bitcoin_wallet_sources.find_by!(receive_address: CHANGE).destroy!
-    @wallet.bitcoin_wallet_addresses.destroy_all
-    @wallet.sources_changed!
-    BitcoinWalletAccount::Syncer.new(@wallet, provider: @provider).perform
-    assert_equal BigDecimal("0.2"), @wallet.reload.quantity
-    assert_equal 100, @account.reload.cash_balance
-    assert_equal 0, @account.balances.find_by!(date: Date.current).net_market_flows
   end
 end

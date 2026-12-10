@@ -31,6 +31,34 @@ class ExchangeRateTest < ActiveSupport::TestCase
     end
   end
 
+  test "a blank saved provider resolves to the default instead of raising" do
+    ExchangeRate.unstub(:provider)
+    Setting.exchange_rate_provider = ""
+
+    with_env_overrides("EXCHANGE_RATE_PROVIDER" => nil, "TWELVE_DATA_API_KEY" => "test-key") do
+      assert_equal "", Setting.exchange_rate_provider, "precondition: a blank row is stored"
+      assert_equal "twelve_data", ExchangeRate.configured_provider_name
+      assert_equal "twelve_data", ExchangeRate.provider_name
+      assert_instance_of Provider::TwelveData, ExchangeRate.provider
+    end
+  ensure
+    Setting.exchange_rate_provider = nil
+  end
+
+  test "a padded or capitalised ENV provider resolves to its registry name" do
+    ExchangeRate.unstub(:provider)
+    Setting.exchange_rate_provider = "twelve_data"
+
+    with_env_overrides("EXCHANGE_RATE_PROVIDER" => " Frankfurter ") do
+      assert_equal "frankfurter", ExchangeRate.configured_provider_name
+      assert_equal "frankfurter", ExchangeRate.provider_name
+      assert_not ExchangeRate.fallback_provider?
+      assert_instance_of Provider::Frankfurter, ExchangeRate.configured_provider
+    end
+  ensure
+    Setting.exchange_rate_provider = nil
+  end
+
   test "keyless fallback on a signed-in request tries Frankfurter once, then skips it for a minute" do
     keyless_fallback(signed_in: true) do
       stub_request(:get, %r{/rate/SEK/JPY}).to_timeout
@@ -244,7 +272,7 @@ class ExchangeRateTest < ActiveSupport::TestCase
     assert_nil ExchangeRate.find_or_fetch_rate(from: "USD", to: "EUR", date: Date.current, cache: true)
   end
 
-  test "caches the latest cross on the date of its source-to-USD quote" do
+  test "caches the latest cross on its shared observation date" do
     ExchangeRate.delete_all
     date = Date.current
     common_date = date - 1
@@ -259,8 +287,8 @@ class ExchangeRateTest < ActiveSupport::TestCase
     @provider.expects(:fetch_exchange_rates).with(from: "USD", to: "RUB", **window)
              .returns(provider_success_response([ OpenStruct.new(from: "USD", to: "RUB", date: common_date, rate: 80) ]))
 
-    assert_equal 0.176, ExchangeRate.find_or_fetch_rate(from: "KZT", to: "RUB", date: date).rate.to_f
-    assert_equal [ [ date, BigDecimal("0.176") ] ], ExchangeRate.where(from_currency: "KZT", to_currency: "RUB").pluck(:date, :rate)
+    assert_equal 0.16, ExchangeRate.find_or_fetch_rate(from: "KZT", to: "RUB", date: date).rate.to_f
+    assert_equal [ [ common_date, BigDecimal("0.16") ] ], ExchangeRate.where(from_currency: "KZT", to_currency: "RUB").pluck(:date, :rate)
   end
 
   test "does not ask Yahoo for the USD legs when its single lookup failed on authentication" do

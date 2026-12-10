@@ -1,10 +1,10 @@
 # On-chain (self-custody) wallets
 
 Sure can track wallets you hold the keys to — Bitcoin, six EVM networks,
-Solana, Polkadot and the Cosmos Hub — from public addresses. The Bitcoin
-preview also accepts an account-level **extended public key** for watch-only
-address discovery. Nothing is signed, no private key or seed phrase is ever
-entered, and no API key is required for any chain.
+Solana, Polkadot and the Cosmos Hub — from public addresses. The Bitcoin preview
+also accepts an account-level **extended public key** for watch-only address
+discovery. Nothing is signed, no private key or seed phrase is ever entered, and
+no API key is required for any chain.
 
 This document covers where the data comes from, what needs configuring, the
 limits you will hit, and how to diagnose a wallet that looks wrong.
@@ -82,6 +82,7 @@ listed, so the cause is visible without having to reproduce it.
 | Optimism | Blockscout (`optimism.blockscout.com`) | No | `BLOCKSCOUT_OPTIMISM_URL` |
 | Polygon | Blockscout (`polygon.blockscout.com`) | No | `BLOCKSCOUT_POLYGON_URL` |
 | Gnosis | Blockscout (`gnosis.blockscout.com`) | No | `BLOCKSCOUT_GNOSIS_URL` |
+| Avalanche C-Chain | Routescan (`api.routescan.io`) | No | `ROUTESCAN_AVALANCHE_URL` |
 | Solana | Public JSON-RPC (`api.mainnet-beta.solana.com`) | No | `SOLANA_RPC_URL` |
 | Solana token names | Jupiter token search (`lite-api.jup.ag`) | No | `SOLANA_TOKEN_LIST_URL` |
 | Cosmos Hub | Public REST node (`cosmos-rest.publicnode.com`) | No | `COSMOS_REST_URL` |
@@ -116,16 +117,17 @@ address, the cost is roughly:
 |---|---|
 | Bitcoin | 1 + up to 10 history pages |
 | EVM | 1 summary + up to 10 pages of transfers + up to 10 pages of token transfers |
-| Solana | ~2 + up to 25 transaction reads |
+| Avalanche C-Chain | 1 balance + up to 10 pages of token balances + up to 10 pages of transfers + up to 10 pages of token transfers |
+| Solana | ~4 + up to 25 transaction reads |
 | Cosmos Hub | 4, plus a page per extra 200 validators staked with |
 | Polkadot | 1 |
 
 History is capped by default at 10 pages per source — 250 transactions for
-Bitcoin, 10 pages per EVM collection — and at 25 transactions for Solana, which
-spends one request per transaction rather than per page. Wallets with more
-history than that keep their **current balance correct** — balances come from an
-address summary, never from history — but their oldest transfers are not
-imported.
+Bitcoin, 10 pages per EVM collection (Avalanche's token list included) — and at
+25 transactions for Solana, which spends one request per transaction rather than
+per page. Wallets with more history than that keep their **current balance
+correct** — balances come from an address summary, never from history — but
+their oldest transfers are not imported.
 
 Raise both caps with `ONCHAIN_HISTORY_MAX_PAGES` (default 10, maximum 200); the
 Solana budget scales with it proportionally. The request cost in the table above
@@ -152,14 +154,19 @@ surfaces at most **200 tokens** per address, settable with
 
 The native coin is never affected, and anything already tracked keeps syncing
 regardless. On EVM networks the tokens kept are ranked by the market cap the
-indexer reports, so real assets survive the cap and airdrops fall off the end.
-Solana RPC offers no such signal, so there the order is by mint address —
-arbitrary, but identical between syncs, which is what stops the cap from
-reshuffling a wallet every night. The cap is stated in the review screen and in
+indexer reports, then by holding value where it reports a price but no market
+cap (Routescan, on Avalanche), so real assets survive the cap and airdrops fall
+off the end. Avalanche's token list is itself paginated: when it stops on the
+page cap, a tracked token missing from the pages read keeps its last known
+balance rather than being zeroed. Solana RPC offers no such signal, so there
+the order is by mint address — arbitrary, but identical between syncs, which is
+what stops the cap from reshuffling a wallet every night. The cap is stated in the review screen and in
 Manage wallets whenever it applies.
 
-Detecting which network an address belongs to costs **exactly one request per
-candidate network**, and never reads history. If an explorer is down during
+Detecting which network an address belongs to costs **one request per candidate
+network**, and never reads history. Avalanche is the exception: when the address
+holds no AVAX, a second request asks whether it holds tokens, because Routescan
+has no single endpoint that answers both. If an explorer is down during
 detection, that network simply reports "nothing found" instead of failing the
 whole flow; you can still pick it by hand.
 
@@ -217,7 +224,7 @@ of zero while their quantities were tracked correctly.
 So: **a zero next to a token you know is worth something almost always means the
 provider does not list that token, not that the balance is wrong.** Check the
 quantity, which is read straight from the chain. Native coins (BTC, ETH, SOL,
-POL, XDAI) and large-cap tokens are the well-covered case.
+POL, XDAI, AVAX) and large-cap tokens are the well-covered case.
 
 Pricing by contract address instead of by symbol would close most of the gap, and
 the data is already close at hand — the EVM indexer returns an exchange rate per
@@ -226,40 +233,99 @@ uses for valuation. That change belongs to how crypto enters Sure's price
 pipeline rather than to this feature, so it is not something you can configure
 your way out of today.
 
-**DeFi positions are not seen at all.** Staked ETH, liquidity-pool tokens,
-lending positions and Solana stake accounts are invisible: only natively-held
-coins and fungible tokens sitting at the address are read. A wallet holding most
+**DeFi positions are not seen at all.** Staked ETH, liquidity-pool tokens and
+lending positions are invisible: only natively-held coins and fungible tokens
+sitting at the address are read. A wallet holding most
 of its value in a staking or lending protocol will report a fraction of it. This
 is a scope limit, not a bug — nothing in the UI claims those positions were
 checked.
 
-**The original Bitcoin linking flow tracks one address.** Extended keys remain
-invalid in that flow. To aggregate addresses and discover an HD account's receive
-and change branches, use the Bitcoin preview below. HD discovery initially
-supports mainnet Native SegWit only; Legacy, Nested SegWit and Taproot accounts
-can still be tracked through manually supplied public addresses.
+**Bitcoin is one address at a time.** Extended keys (`xpub`, `ypub`, `zpub`) are
+not supported and are rejected as addresses. This matters: most Bitcoin wallets
+are HD wallets, where one extended key derives thousands of addresses and change
+is sent to derived ones. Tracking a single address of such a wallet reports only
+that address's balance, which is usually a fraction of the wallet. Supporting
+extended keys would require BIP32 derivation — a dependency this codebase
+deliberately avoids — or a descriptor-indexing backend. If you use a single-address
+setup, or want to follow one specific address, this works exactly as expected.
+
+**Solana token names depend on a token list.** RPC returns mints, not names, so
+names come from Jupiter's token search — and only for mints it reports as
+*verified*. Anyone can mint a token calling itself USDC, so an unverified or
+unknown mint keeps a label built from its mint address and is tracked by quantity
+only, rather than being handed the real asset's price. A handful of major mints
+resolve without the list, so they keep working if it is unreachable. Names are
+cached for 24 hours per mint, misses included.
+
+**Solana native staking counts towards the SOL balance.** Every stake account
+the address can withdraw from is added in full — activating, active,
+deactivating or inactive, with the rewards the network compounds into it and
+its rent reserve. Staking, unstaking and withdrawing back to the wallet are not
+recorded as transfers, since the SOL never leaves the holder; withdrawing stake
+to another address is. Stake accounts whose withdraw authority is another
+address (a custodian, for instance) are not counted, so SOL staked into one is
+recorded as sent. Handing a stake account's withdraw authority to someone else,
+or receiving one, changes the balance without a transfer in the history.
+Liquid staking tokens (JitoSOL, mSOL…) are ordinary SPL tokens and are read as
+such. Stake accounts are found with `getProgramAccounts`; on a `SOLANA_RPC_URL`
+node that does not serve it, the SOL at the address is still synced, staked SOL
+is left out, and the gap is written to the debug log.
+
+**Cosmos Hub has no transfer history.** Public nodes do not index
+transactions, so only the ATOM balance is read: spendable, staked, unbonding and
+unclaimed staking rewards (whole uatom only), but not IBC tokens. Past transfers
+are not imported, so claimed rewards and staking changes appear as balance
+changes rather than as entries.
+
+**Polkadot has no transfer history.** No keyless source indexes transfers, so
+only the DOT balance on Asset Hub is read, staked DOT included. Other Asset Hub
+tokens are not. Past transfers are not imported.
+
+**Fees are not itemised.** Network fees are included in the net effect of each
+transfer rather than recorded separately. On Solana, native balance changes below
+0.0001 SOL are treated as fees and ignored.
+
+**Bridged assets are normalised.** USDC.e, USDbC, USDT0, WETH and similar
+1:1-redeemable forms are tracked as their canonical asset, so the same asset held
+on two networks is one Security rather than two.
+
+**Prices are daily and USD-quoted.** Values are converted into your family
+currency using Sure's exchange rates. A transfer whose day has no price becomes a
+zero-amount excluded entry rather than a trade.
+
+**NFTs are not tracked.** They are filtered out by token standard, so an NFT is
+never mistaken for a balance of one fungible token.
 
 ## Multi-address Bitcoin accounts
 
 An administrator with **Settings → Preferences → Preview features** enabled can
-open an existing Crypto account's menu and choose **Connect Bitcoin wallet**.
+open the menu for a manual Crypto account they own or have full control over
+and choose **Connect Bitcoin wallet**.
 This preserves the existing account, its other assets and its cash balance.
+An account that only has a balance typed by hand, with no holdings or
+transactions, is taken to hold just these coins: tracking replaces that balance
+with the wallet value, and its cash starts at zero.
 
-1. Choose the existing BTC position, if the account has one.
-2. Add a public address, or select **Native SegWit account (xpub / zpub)**.
-3. For an extended key, supply its account-level public key and a receive address
-   independently verified on the hardware wallet. On Ledger Wallet, the public
-   key is available in the Bitcoin account's advanced details. Never enter a
-   recovery phrase, xprv, zprv or private key.
-4. Wait for background discovery and review the aggregate BTC quantity.
-5. Connect the position. The observed quantity replaces the existing quantity;
-   it is not added to it a second time.
+The wallet must be the account's only provider. An account linked to an
+exchange or another provider cannot track a Bitcoin wallet, and an account that
+has tracked one cannot later be linked to another provider: its cash stays
+anchored to the date the wallet was connected, even after disconnecting.
+
+1. Choose the existing BTC position, if the account has more than one.
+2. Paste a public address, or the account-level public key (xpub / zpub).
+3. For a key, also supply a receive address independently verified on the
+   hardware wallet. On Ledger Wallet, the public key is available in the Bitcoin
+   account's advanced details. Never enter a recovery phrase, xprv, zprv or
+   private key.
+4. Wait for background discovery and review the wallet's value and BTC quantity.
+5. Choose **Start tracking**. The observed quantity replaces the existing
+   quantity; it is not added to it a second time.
 
 ![Bitcoin quantity preview](images/bitcoin-wallet-preview.png)
 
 Each key covers one Bitcoin account, not every account on a physical Ledger.
-Add additional account keys or addresses under **Manage Bitcoin wallet → Add
-another source**. Duplicate addresses within the aggregate are counted once.
+Add additional account keys or addresses under **Manage Bitcoin wallet →
+Addresses and sources**. Duplicate addresses within the aggregate are counted once.
 The same address cannot be counted by another wallet in the household.
 
 The key is stored using Active Record encryption. Configure all three encryption
@@ -272,7 +338,11 @@ Discovery scans receive `/0/index` and change `/1/index`, including used address
 whose balance is now zero. The default gap is 20 consecutive unused addresses per
 branch. Increase it, up to 1000, if the wallet generated a larger unused gap.
 Discovery checks at most 200 addresses per job, saves its cursor and continues in
-another job. A wallet using addresses beyond the selected gap needs a larger gap
+another job. After a wallet is connected, hourly syncs re-check 20 addresses past
+the last used address on each branch; the full configured gap is re-checked once
+a day. A large gap therefore costs about two address reads per gap step per day.
+Point `MEMPOOL_SPACE_URL` at a self-hosted explorer to keep these reads private
+and off the public rate limits. A wallet using addresses beyond the selected gap needs a larger gap
 or explicit manual addresses; the UI does not claim to discover other accounts.
 
 Current balance is the sum of confirmed address balances plus the net effect of
@@ -300,61 +370,25 @@ observed quantity intact. If no market quote or FX rate is available, the wallet
 quantity remains visible and the previous account valuation is retained with a
 warning instead of publishing a zero-valued BTC position.
 
-Connected wallets update hourly, on a family sync and through **Sync wallet**.
-An incomplete address read, changed chain tip or inconsistent mempool preserves
-the last complete balance. The status API reports freshness, source/address
+Connected wallets update hourly, on a family sync and through **Read now**.
+If new blocks arrive during a read, Sure checks which wallet addresses they
+affected and refreshes those addresses and addresses with pending transactions.
+If the chain reorganizes, the explorer returns incomplete data or the mempool
+changes inconsistently, Sure keeps the last complete balance while it retries.
+The status API reports freshness, source/address
 counts and history completeness without revealing keys or address lists.
 Wallet reads, discovery checkpoints and account materialization are linked in
 the normal Sync tree, including retries, cancellation and the family timezone.
-The dialog refreshes while work is pending, separates confirmed quantity from
-pending change, and shows a bounded address list. A preview older than two hours
+The dialog refreshes while work is pending, shows unconfirmed BTC separately,
+and shows a bounded address list. A preview older than two hours
 must be refreshed before connection.
 
 ![Connected Bitcoin wallet](images/bitcoin-wallet-connected.png)
 
-Disconnecting retains the account, its current positions and all imported
-entries; tracking becomes manual. Turning Preview off hides the management UI
+Disconnecting (**Stop tracking**) retains the account, its current positions and
+all imported entries; tracking becomes manual and the cash anchor stays. Turning Preview off hides the management UI
 but does not disconnect an existing wallet or stop its background sync.
 The normal account sync action remains available after Preview is disabled.
-
-### Database changes for shared accounting
-
-The additive Rails 8.1 migrations add `cash_entry_total` and `superseded_at` to
-valuations. Existing accounts and credentials are not rewritten; cash anchors
-are established only when an administrator connects a position publisher.
-
-**Solana token names depend on a token list.** RPC returns mints, not names, so
-names come from Jupiter's token search — and only for mints it reports as
-*verified*. Anyone can mint a token calling itself USDC, so an unverified or
-unknown mint keeps a label built from its mint address and is tracked by quantity
-only, rather than being handed the real asset's price. A handful of major mints
-resolve without the list, so they keep working if it is unreachable. Names are
-cached for 24 hours per mint, misses included.
-
-**Cosmos Hub has no transfer history.** Public nodes do not index
-transactions, so only the ATOM balance is read: spendable, staked, unbonding and
-unclaimed staking rewards (whole uatom only), but not IBC tokens. Past transfers
-are not imported, so claimed rewards and staking changes appear as balance
-changes rather than as entries.
-
-**Polkadot has no transfer history.** No keyless source indexes transfers, so
-only the DOT balance on Asset Hub is read, staked DOT included. Other Asset Hub
-tokens are not. Past transfers are not imported.
-
-**Fees are not itemised.** Network fees are included in the net effect of each
-transfer rather than recorded separately. On Solana, native balance changes below
-0.0001 SOL are treated as fees and ignored.
-
-**Bridged assets are normalised.** USDC.e, USDbC, USDT0, WETH and similar
-1:1-redeemable forms are tracked as their canonical asset, so the same asset held
-on two networks is one Security rather than two.
-
-**Prices are daily and USD-quoted.** Values are converted into your family
-currency using Sure's exchange rates. A transfer whose day has no price becomes a
-zero-amount excluded entry rather than a trade.
-
-**NFTs are not tracked.** They are filtered out by token standard, so an NFT is
-never mistaken for a balance of one fungible token.
 
 ## Troubleshooting
 

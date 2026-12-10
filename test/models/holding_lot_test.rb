@@ -147,6 +147,23 @@ class HoldingLotTest < ActiveSupport::TestCase
     assert_equal 83, holding_qty(@split, d(10)), "the split and a sale are crossed"
   end
 
+  test "lot quantities use the preferred holding only for cash-anchored accounts" do
+    setup_account
+    @account.create_cash_anchor!
+    unanchored = @family.accounts.create!(name: "Unanchored", balance: 0, currency: "USD", accountable: Investment.new)
+    security = securities(:msft)
+
+    [ @account, unanchored ].each do |account|
+      account.holdings.create!(security: security, date: Date.current, qty: 2, price: 10, amount: 20, currency: "EUR")
+      account.holdings.create!(security: security, date: Date.current, qty: 5, price: 10, amount: 50, currency: "USD", materialized: true)
+    end
+    HoldingLot.create!(account: @account, security: security, currency: "USD", qty: 2)
+    HoldingLot.create!(account: unanchored, security: security, currency: "USD", qty: 7)
+
+    assert_equal Set[[ @account.id, security.id ], [ unanchored.id, security.id ]],
+      HoldingLot.in_partition([ @account.id, unanchored.id ], [ security.id ])
+  end
+
   # 10 / 1.5 rounds to 18 places and back to 10.000000000000000001; the
   # opening lot takes that rounding, so the lots add up to the holding.
   test "a split that does not divide evenly leaves the lots adding up to the provider's quantity" do
@@ -202,6 +219,51 @@ class HoldingLotTest < ActiveSupport::TestCase
       materialize(:reverse)
 
       assert_equal BigDecimal("2"), HoldingLot.where(account: @account, security: security).sum(:qty)
+      assert_includes HoldingLot.in_partition([ @account.id ], [ security.id ]), [ @account.id, security.id ]
+    end
+  end
+
+  # Each 2-share short scales to 0.666666666666666667 under a 1-for-3 split,
+  # but the position scales once, to 1.333333333333333333 short.
+  test "short sales across a split that does not divide evenly leave fifo lots equal to the position" do
+    travel_to TODAY do
+      setup_account
+      @account.update!(cost_basis_method: "fifo")
+      security = priced_security("SPL6", 30)
+      sale = trade(security, -2, 30, 2)
+      trade(security, -2, 30, 3)
+      Security::Split.create!(security: security, ex_date: d(4), numerator: 1, denominator: 3, source: "manual")
+      trade(security, 10, 30, 5)
+
+      materialize(:forward)
+
+      # The 4 short shares are 1.333333333333333333 after the split, so the
+      # purchase of 10 leaves 8.666666666666666667 open.
+      assert_equal BigDecimal("8.666666666666666667"), holding_qty(security, d(10))
+      lots = HoldingLot.where(account: @account, security: security).sum(:qty)
+      assert_equal BigDecimal("8.666666666666666667"), lots, "the lots hold what the position holds"
+      assert_includes HoldingLot.in_partition([ @account.id ], [ security.id ]), [ @account.id, security.id ]
+      assert_includes HoldingLotDisposal.readable_by_sale([ sale.entryable ]).keys, sale.id, "the sale's disposals are read"
+    end
+  end
+
+  test "short sales across a split that does not divide evenly leave reverse-synced lots equal to the position" do
+    travel_to TODAY do
+      setup_account
+      @account.update!(cost_basis_method: "fifo")
+      link_account
+      security = priced_security("SPL7", 30)
+      trade(security, -2, 30, 2)
+      trade(security, -2, 30, 3)
+      Security::Split.create!(security: security, ex_date: d(4), numerator: 1, denominator: 3, source: "manual")
+      trade(security, 10, 30, 5)
+      @account.holdings.create!(security: security, date: d(10), qty: BigDecimal("8.666666666666666667"), price: 30,
+        amount: 260, currency: "USD", account_provider: @account_provider)
+
+      materialize(:reverse)
+
+      lots = HoldingLot.where(account: @account, security: security).sum(:qty)
+      assert_equal BigDecimal("8.666666666666666667"), lots, "the lots hold what the position holds"
       assert_includes HoldingLot.in_partition([ @account.id ], [ security.id ]), [ @account.id, security.id ]
     end
   end
@@ -829,11 +891,10 @@ class HoldingLotTest < ActiveSupport::TestCase
 
   # --- The fallback reads user-set lot costs ------------------------------------
 
-  # The fallback divides by the trades' own quantities, which a later split
-  # does not restate, so a user-set cost spread over them would read high.
-  # Across a split the transferred units stay unknown, as before the cost was
-  # set, in both the single and the batched path.
-  test "the avg-cost fallback leaves a costed transfer unknown across a later split" do
+  # The fallback replays the cost over the units the transfer brought in and
+  # rescales it on the split, so 1500 for 10 units is 75 for each of the 20
+  # held, not 150, in both the single and the batched path.
+  test "the avg-cost fallback keeps a costed transfer's cost across a later split" do
     travel_to TODAY do
       setup_account
       link_account
@@ -845,10 +906,10 @@ class HoldingLotTest < ActiveSupport::TestCase
 
       HoldingLot.find_by!(source_entry: transfer).set_manual_total_cost!(1500)
 
-      assert_nil Holding.find(provider_row.id).avg_cost, "not 1500 / 10, the unsplit units"
+      assert_equal Money.new(75), Holding.find(provider_row.id).avg_cost, "not 1500 / 10, the unsplit units"
       batch = [ Holding.find(provider_row.id) ]
       Holding.preload_avg_costs(batch)
-      assert_nil batch.first.avg_cost
+      assert_equal Money.new(75), batch.first.avg_cost
     end
   end
 

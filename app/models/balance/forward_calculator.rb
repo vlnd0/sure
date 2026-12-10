@@ -15,11 +15,20 @@ class Balance::ForwardCalculator < Balance::BaseCalculator
   end
 
   # Rebuild daily balances from dated total valuations, cash anchors and ledger flows.
-  def calculate
+  def calculate(as_of: nil)
     Rails.logger.tagged("Balance::ForwardCalculator") do
-      start_cash_balance, start_non_cash_balance = resolve_starting_balances
+      if as_of
+        # An anchor replays the cached ledger through its own date. Any opening
+        # valuation establishes the starting balance when the replay reaches it.
+        start_date = [ sync_cache.entries.first&.date, as_of ].compact.min
+        end_date = as_of
+        start_cash_balance = start_non_cash_balance = 0
+      else
+        start_cash_balance, start_non_cash_balance = resolve_starting_balances
+        start_date, end_date = calc_start_date, calc_end_date
+      end
 
-      calc_start_date.upto(calc_end_date).map do |date|
+      start_date.upto(end_date).map do |date|
         valuation = sync_cache.get_valuation(date)
 
         if valuation
@@ -29,7 +38,8 @@ class Balance::ForwardCalculator < Balance::BaseCalculator
           )
           end_non_cash_balance = valuation.amount - end_cash_balance
         elsif (cash_anchor = sync_cache.get_cash_anchor(date))
-          end_cash_balance = cash_anchor.amount + cash_anchor.entryable.cash_entry_total.to_d - sync_cache.cash_entry_total(date)
+          ledger_delta = cash_anchor.entryable.cash_entry_total.to_d - sync_cache.cash_entry_total(date)
+          end_cash_balance = cash_anchor.amount + ledger_delta * flows_factor
           end_non_cash_balance = holdings_value_for_date(date)
         else
           end_cash_balance = derive_end_cash_balance(start_cash_balance: start_cash_balance, date: date)
@@ -66,15 +76,23 @@ class Balance::ForwardCalculator < Balance::BaseCalculator
     end
   end
 
+  # Use the same ledger snapshot as the calculated cash balance.
+  def cash_entry_total(date)
+    sync_cache.cash_entry_total(date)
+  end
+
   private
     # Returns [start_cash_balance, start_non_cash_balance] for the first iteration.
     #
     # In incremental mode: load the persisted end-of-day balance for window_start_date - 1
     # from the DB and use that as the seed. Falls back to full recalculation when:
     #   - No prior balance record exists in the DB, or
+    #   - The account is a loan whose principal is replayed from origination, or
     #   - The prior balance has a non-zero non-cash component (e.g. investment holdings)
     #     because Holding::Materializer always does a full recalc, which could make the
-    #     persisted non-cash seed stale relative to freshly-computed holding prices.
+    #     persisted non-cash seed stale relative to freshly-computed holding prices, or
+    #   - The prior balance is marked holdings_valued_at_parity, because its cash may
+    #     carry a 1:1 valuation forward, and only a full run carries that mark with it.
     def resolve_starting_balances
       if @window_start_date.present?
         if multi_currency_account?
@@ -83,14 +101,25 @@ class Balance::ForwardCalculator < Balance::BaseCalculator
           return opening_starting_balances
         end
 
+        # A windowed cache would hand the loan replay only the window's
+        # entries, so it would charge interest the earlier payments covered.
+        # This holds whatever the preview says today: a toggle since the prior
+        # balance was persisted would mix a replayed series with an unreplayed
+        # window, in either direction.
+        if loan_ledger_replayable?
+          Rails.logger.info("Loan ledger is replayed from origination, falling back to full recalculation")
+          @fell_back = true
+          return opening_starting_balances
+        end
+
         prior = prior_balance
 
-        if prior && ((prior.end_non_cash_balance || 0).zero? || account.accounting_start_date)
+        if prior && ((prior.end_non_cash_balance || 0).zero? || account.accounting_start_date) && !prior.holdings_valued_at_parity
           Rails.logger.info("Incremental sync from #{@window_start_date}, seeding from persisted balance on #{prior.date}")
           @fell_back = false
           return [ prior.end_cash_balance, prior.end_non_cash_balance ]
         elsif prior
-          Rails.logger.info("Prior balance has non-cash component, falling back to full recalculation")
+          Rails.logger.info("Prior balance has non-cash component or a parity mark, falling back to full recalculation")
         else
           Rails.logger.info("No persisted balance found for #{@window_start_date - 1}, falling back to full recalculation")
         end
@@ -134,22 +163,21 @@ class Balance::ForwardCalculator < Balance::BaseCalculator
         .find_by(date: @window_start_date - 1)
     end
 
+    # Cash anchors rebase against the full ledger total, so anchored accounts load every entry.
     def sync_cache
-      @sync_cache ||= Balance::SyncCache.new(account, start_date: (@window_start_date if incremental?))
+      @sync_cache ||= Balance::SyncCache.new(account, start_date: (@window_start_date if incremental? && !account.accounting_start_date))
     end
 
     def calc_start_date
       incremental? ? @window_start_date : calculation_start_date
     end
 
-    # Exclude future positions from the current balance in cash-anchor accounting.
     def calc_end_date
-      # Scheduled (future-dated) entries must not extend the calculation window --
-      # otherwise their flows would materialize a balance dated in the future,
-      # and Balance::Materializer#update_account_info would surface that as the
-      # account's *current* balance. See Entry#scheduled? and Balance::SyncCache.
-      finish = [ account.entries.excluding_pending.where(date: ..Date.current).maximum(:date), account.holdings.maximum(:date) ].compact.max || Date.current
-      account.accounting_start_date ? [ finish, Date.current ].min : finish
+      # Scheduled entries and future holdings only enter the calculation once
+      # their dates arrive.
+      last_entry = account.entries.excluding_pending.where(date: ..Date.current).maximum(:date)
+      last_holding = account.holdings.through_today.where(superseded: false).maximum(:date)
+      [ last_entry, last_holding ].compact.max || Date.current
     end
 
     # Negative entries amount on an "asset" account means, "account value has increased"

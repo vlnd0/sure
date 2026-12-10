@@ -17,11 +17,12 @@ class Holding::PortfolioCache
     end
   end
 
-  # Configure quote fallback, currency conversion and optional stored-rate-only reads.
+  # carry_forward_prices lets a cash-anchored account value a day without a quote at the last known one.
   def initialize(account, use_holdings: false, security_ids: nil, carry_forward_prices: false, stored_rates_only: false)
     @account = account
     @use_holdings = use_holdings
     @security_ids = security_ids
+    @prices_at_parity = Set.new
     @carry_forward_prices = carry_forward_prices
     @stored_rates_only = stored_rates_only
     load_prices
@@ -51,6 +52,8 @@ class Holding::PortfolioCache
       index = dates.bsearch_index { |value| value > date }
       previous_date = index ? (dates[index - 1] if index.positive?) : dates.last
       price_with_priority = security[:prices_by_date][previous_date] if previous_date
+      # A quote carried across a split is for a pre-split share.
+      carried_split = split_factor_between(security_id, previous_date, date)
     end
 
     return nil unless price_with_priority
@@ -58,22 +61,31 @@ class Holding::PortfolioCache
     price = price_with_priority.price
     return nil unless price
 
-    price_money = Money.new(price.price, price.currency)
+    price_money = Money.new(carried_split ? Security::Split.unscale(price.price, carried_split) : price.price, price.currency)
 
     begin
       if @stored_rates_only && price.currency != currency
-        rate = ExchangeRate.where(from_currency: price.currency, to_currency: currency)
-          .where(date: (date - ExchangeRate::NEAREST_RATE_LOOKBACK_DAYS)..date).order(date: :desc).first
-        return nil unless rate&.rate.to_d.positive?
+        rate = ExchangeRate.find_stored_rate(from: price.currency, to: currency, date: date)
+        return nil unless rate
 
-        converted_amount = price.price * rate.rate
+        converted_amount = price_money.amount * rate.rate
       else
         converted_amount = price_money.exchange_to(currency, date: date).amount
       end
+      # A calculated row priced at 1:1 is stored in the account's currency, so
+      # its price converts here at no rate; the row's mark carries over.
+      if price_with_priority.at_parity
+        @prices_at_parity << [ security_id, date, source ]
+      else
+        @prices_at_parity.delete([ security_id, date, source ])
+      end
     rescue Money::ConversionError
-      raise if @carry_forward_prices
+      # Anchored accounts keep the last valued holding (gapfill) instead of
+      # booking an unconverted quote or failing the whole sync.
+      return nil if @carry_forward_prices
 
       converted_amount = price.price
+      @prices_at_parity << [ security_id, date, source ]
     end
 
     Security::Price.new(
@@ -84,8 +96,19 @@ class Holding::PortfolioCache
     )
   end
 
+  # True when #get_price returned this price unconverted, at 1:1, for want of
+  # a rate. The price it returns is in the account's currency either way, so
+  # this is the only place that knows.
+  def price_at_parity?(security_id, date, source: nil)
+    @prices_at_parity.include?([ security_id, date, source ])
+  end
+
   def get_securities
     @security_cache.map { |_, v| v[:security] }
+  end
+
+  def get_holdings(security_id)
+    holdings_by_security_id[security_id]
   end
 
   # The ratio of the split a security goes ex on this date, or nil when it
@@ -119,7 +142,11 @@ class Holding::PortfolioCache
   end
 
   private
-    PriceWithPriority = Data.define(:price, :priority, :source)
+    PriceWithPriority = Data.define(:price, :priority, :source, :at_parity) do
+      def initialize(price:, priority:, source:, at_parity: false)
+        super
+      end
+    end
 
     # Only splits the holdings can see: from the account's start date, when
     # its holdings begin, to today. A split announced for a future ex-date is
@@ -166,18 +193,26 @@ class Holding::PortfolioCache
     end
 
     def holdings
-      @holdings ||= account.holdings.chronological.to_a
+      @holdings ||= begin
+        scope = account.holdings
+        # Rebuild anchored prices from observations so a corrected split can change them.
+        if @carry_forward_prices
+          scope = scope.where(security_id: @security_ids) if @security_ids
+          scope.where(materialized: false).preferred_on_date.to_a
+        else
+          scope.where(superseded: false).chronological.to_a
+        end
+      end
     end
 
     def holdings_by_security_id
       @holdings_by_security_id ||= holdings.group_by(&:security_id)
     end
 
-    # Include selected securities before their journal or initial provider holding exists.
     def collect_unique_securities
       ids = trades_by_security_id.keys
       ids |= holdings_by_security_id.keys if use_holdings
-      ids = @security_ids if @security_ids
+      ids = @stored_rates_only ? @security_ids : (ids & @security_ids) if @security_ids
 
       Security.where(id: ids).to_a
     end
@@ -310,7 +345,8 @@ class Holding::PortfolioCache
                 date: holding.date
               ),
               priority: 3,
-              source: "holding"
+              source: "holding",
+              at_parity: holding.price_at_parity
             )
           end
         else
@@ -343,7 +379,7 @@ class Holding::PortfolioCache
         price_unpriced_trade_days(security_id, trades, earlier: earlier[security_id])
       end
       @security_cache.each do |security_id, cached|
-        cached[:price_dates] = cached[:prices_by_date].keys.sort
+        cached[:price_dates] = cached[:prices_by_date].keys.sort if @carry_forward_prices
         reprice_holding_source(security_id)
       end
     end
@@ -355,13 +391,14 @@ class Holding::PortfolioCache
     # forward; otherwise, where the day has none, the row's own, as before.
     def reprice_holding_source(security_id)
       cached = @security_cache[security_id]
+      known_dates = nil
       cached[:passed_over_holdings].each do |holding|
         key = [ holding.date, "holding" ]
         next if cached[:prices_by_date_and_source].key?(key)
 
         price = cached[:prices_by_date][holding.date]&.price
         if price.nil? && cached[:carried_dates].include?(holding.date)
-          known_dates = cached[:price_dates]
+          known_dates ||= cached[:prices_by_date].keys.sort
           index = known_dates.bsearch_index { |d| d >= holding.date } || known_dates.size
           if index.positive?
             carried = cached[:prices_by_date][known_dates[index - 1]].price

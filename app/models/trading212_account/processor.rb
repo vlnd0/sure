@@ -17,7 +17,7 @@ class Trading212Account::Processor
 
     # Anchor the reported balance AFTER importing, so the previous reading can be judged
     # against a complete ledger. See Account::CurrentBalanceManager.
-    account.set_current_balance(total_balance, date: date, provider_balance: true)
+    account.set_current_balance(total_balance, date: date)
 
     account.broadcast_sync_complete
   end
@@ -28,7 +28,6 @@ class Trading212Account::Processor
       @account ||= trading212_account.current_account
     end
 
-    # Stage the reported total without directly replacing a mixed account's valuation.
     def update_account_balance!
       total_balance = trading212_account.current_balance || 0
       cash_balance = trading212_account.cash_balance || 0

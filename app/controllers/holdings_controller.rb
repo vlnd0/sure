@@ -1,9 +1,9 @@
 class HoldingsController < ApplicationController
   include StreamExtensions
-  rescue_from Holding::ManagedPositionError, with: :reject_managed_position_change
 
   before_action :set_holding, only: %i[show update destroy unlock_cost_basis remap_security reset_security sync_prices]
   before_action :require_holding_write_permission!, only: %i[update destroy unlock_cost_basis remap_security reset_security sync_prices]
+  rescue_from Holding::ManagedPositionError, with: :redirect_managed_position
 
   def index
     @account = accessible_accounts.find(params[:account_id])
@@ -22,6 +22,10 @@ class HoldingsController < ApplicationController
     # cleared.
     @lots_provider_cost = @lots.any? && @holding.provider_cost_position?
     @can_write_lots = Account.writable_by(Current.user).exists?(id: @holding.account_id)
+    @can_delete_holding = @can_write_lots && @holding.account.can_delete_holding?(@holding)
+    @can_remap_security = @can_write_lots && !@holding.account.provider_managed_security?(@holding.security_id)
+    @can_reset_security = @can_remap_security && @holding.security_remapped? && @holding.account.linked? &&
+      !@holding.account.provider_managed_security?(@holding.provider_security_id)
   end
 
   def update
@@ -54,11 +58,12 @@ class HoldingsController < ApplicationController
     redirect_to account_path(@holding.account, tab: "holdings")
   end
 
-  # Delete only holdings whose complete journal may be removed by this account.
   def destroy
     if @holding.account.can_delete_holding?(@holding)
       @holding.destroy_holding_and_entries!
       flash[:notice] = t(".success")
+    elsif @holding.account.provider_managed_security?(@holding.security_id)
+      flash[:alert] = t("bitcoin_wallet.managed_position")
     else
       flash[:alert] = t(".cannot_delete")
     end
@@ -69,12 +74,8 @@ class HoldingsController < ApplicationController
     end
   end
 
-  # Remap editable securities and rebuild through the account's accounting strategy.
   def remap_security
-    if @holding.account.provider_managed_security?(@holding.security_id)
-      redirect_to account_path(@holding.account, tab: "holdings"), alert: t("holdings.remap_security.managed_position")
-      return
-    end
+    return redirect_managed_position if @holding.account.provider_managed_security?(@holding.security_id)
 
     # Combobox returns "TICKER|EXCHANGE|PROVIDER" format
     parsed = Security.parse_combobox_id(params[:security_id])
@@ -82,7 +83,7 @@ class HoldingsController < ApplicationController
     # Validate ticker is present (form has required: true, but can be bypassed)
     if parsed[:ticker].blank?
       flash[:alert] = t(".security_not_found")
-      redirect_to account_path(@holding.account, tab: "holdings")
+      redirect_to_holdings_tab
       return
     end
 
@@ -92,10 +93,6 @@ class HoldingsController < ApplicationController
       ticker: parsed[:ticker],
       exchange_operating_mic: parsed[:exchange_operating_mic]
     )
-    if @holding.account.provider_managed_security?(new_security.id)
-      reject_managed_position_change
-      return
-    end
 
     # Honor the user's provider choice (validated by model inclusion check on save)
     new_security.price_provider = parsed[:price_provider] if parsed[:price_provider].present?
@@ -106,30 +103,36 @@ class HoldingsController < ApplicationController
     new_security.failed_fetch_count = 0
     new_security.failed_fetch_at = nil
 
-    new_security.save!
-
-    # The remap and the re-materialization with the new security's prices
-    # commit together under the account row lock, taken first as a sync and a
-    # lot edit take it. The materializer's own lock! reloads the account, so
-    # it reads no associations cached before the remap.
+    # Saving the security, the remap and the re-materialization with the new
+    # security's prices commit together under the account row lock, taken
+    # first as a sync and a lot edit take it, so a failure at any step leaves
+    # nothing changed and the alert below is true. The materializer's own
+    # lock! reloads the account, so it reads no associations cached before
+    # the remap.
     # The around_action :switch_timezone already sets the family timezone
     # for this request, so Date.current is correct here.
     account = Account.find(@holding.account_id)
-    account.with_lock do
-      @holding.remap_security!(new_security)
-      strategy = account.balance_calculation_strategy
-      Balance::Materializer.new(account, strategy: strategy, security_ids: [ new_security.id ]).materialize_balances
+    begin
+      account.with_lock do
+        new_security.save!
+        @holding.remap_security!(new_security)
+        strategy = account.balance_calculation_strategy
+        Balance::Materializer.new(account, strategy: strategy, security_ids: [ new_security.id ]).materialize_balances
+      end
+    rescue Holding::ManagedPositionError
+      raise # rescue_from shows the managed-position alert
+    rescue StandardError => e
+      Rails.logger.warn("remap_security failed for holding #{@holding.id}: #{e.class}: #{e.message}")
+      Rails.error.report(e, handled: true, context: { holding_id: @holding.id, action: "remap_security" })
+      flash[:alert] = t(".failed")
+      redirect_to_holdings_tab
+      return
     end
 
     flash[:notice] = t(".success")
-
-    respond_to do |format|
-      format.html { redirect_to account_path(@holding.account, tab: "holdings") }
-      format.turbo_stream { render turbo_stream: turbo_stream.action(:redirect, account_path(@holding.account, tab: "holdings")) }
-    end
+    redirect_to_holdings_tab
   end
 
-  # Refresh a quote and revalue the selected security without changing provider units.
   def sync_prices
     security = @holding.security
 
@@ -174,29 +177,41 @@ class HoldingsController < ApplicationController
 
     # The reset and the re-materialization of both securities, as a remap
     # re-materializes its target, commit together under the account row lock,
-    # so the lots and holdings each takes back match before the next sync.
+    # so the lots and holdings each takes back match before the next sync,
+    # and a failure at any step rolls both back.
     account = Account.find(@holding.account_id)
-    account.with_lock do
-      @holding.reset_security_to_provider!
-      if reset
-        strategy = account.balance_calculation_strategy
-        Balance::Materializer.new(account, strategy: strategy, security_ids: security_ids).materialize_balances
+    begin
+      account.with_lock do
+        @holding.reset_security_to_provider!
+        if reset
+          strategy = account.balance_calculation_strategy
+          Balance::Materializer.new(account, strategy: strategy, security_ids: security_ids).materialize_balances
+        end
       end
+    rescue Holding::ManagedPositionError
+      raise # rescue_from shows the managed-position alert
+    rescue StandardError => e
+      Rails.logger.warn("reset_security failed for holding #{@holding.id}: #{e.class}: #{e.message}")
+      Rails.error.report(e, handled: true, context: { holding_id: @holding.id, action: "reset_security" })
+      flash[:alert] = t(".failed")
+      redirect_to_holdings_tab
+      return
     end
 
     flash[:notice] = t(".success")
-
-    respond_to do |format|
-      format.html { redirect_to account_path(@holding.account, tab: "holdings") }
-      format.turbo_stream { render turbo_stream: turbo_stream.action(:redirect, account_path(@holding.account, tab: "holdings")) }
-    end
+    redirect_to_holdings_tab
   end
 
   private
 
-    # Report the model's ownership guard through the existing holdings redirect.
-    def reject_managed_position_change
-      redirect_to account_path(@holding.account, tab: "holdings"), alert: t("holdings.remap_security.managed_position")
+    def redirect_managed_position
+      path = account_path(@holding.account, tab: "holdings")
+      alert = t("bitcoin_wallet.managed_position")
+
+      respond_to do |format|
+        format.html { redirect_to path, alert: alert }
+        format.turbo_stream { stream_redirect_to path, alert: alert }
+      end
     end
 
     def trade_republic_categories_for(account)
@@ -218,6 +233,20 @@ class HoldingsController < ApplicationController
         }
       end
     end
+
+    # The drawer's forms submit inside its turbo-frame. A plain redirect is
+    # followed in that frame, which the account page doesn't have, so the
+    # drawer shows "Content missing" and the flash never appears. A
+    # turbo-stream request gets a redirect action, which visits the page.
+    def redirect_to_holdings_tab
+      url = account_path(@holding.account, tab: "holdings")
+
+      respond_to do |format|
+        format.html { redirect_to url }
+        format.turbo_stream { render turbo_stream: turbo_stream.action(:redirect, url) }
+      end
+    end
+
     def set_holding
       @holding = Current.family.holdings
                    .joins(:account)

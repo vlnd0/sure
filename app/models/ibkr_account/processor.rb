@@ -85,7 +85,7 @@ class IbkrAccount::Processor
         # prices, and the cash plug absorbs the difference -- a phantom balance
         # the size of whatever the holdings moved that day, on every day of the
         # account's history.
-        result = manager.set_current_balance(total_balance, date: date, provider_balance: true)
+        result = manager.set_current_balance(total_balance, date: date)
 
         # The manager rescues and reports failure through its result, and its
         # own lock joined this transaction rather than opening one -- so what

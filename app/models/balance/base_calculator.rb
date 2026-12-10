@@ -59,19 +59,29 @@ class Balance::BaseCalculator
     def loan_principal_payments
       return @loan_principal_payments if defined?(@loan_principal_payments)
 
-      @loan_principal_payments = if account.loan? &&
-          account.loan.amortizable? &&
-          account.has_opening_anchor? &&
-          account.family.preview_features_enabled?
+      @loan_principal_payments = if loan_ledger_replayable? && account.family.preview_features_enabled?
         sync_cache.loan_principal_payments(account.loan)
       end
+    end
+
+    # Whether the loan's ledger is one the principal replay walks from its
+    # origination, whether or not the preview is on right now.
+    def loan_ledger_replayable?
+      return @loan_ledger_replayable if defined?(@loan_ledger_replayable)
+
+      @loan_ledger_replayable = account.loan? && Loan::PrincipalPayments.applies_to?(account.loan)
     end
 
     def holdings_value_for_date(date)
       sync_cache.get_holdings_value(date)
     end
 
+    # Cash taken from a total is the total less that day's holdings, so a
+    # holding valued at 1:1 there skews the cash too, and every day carried on
+    # from it, until the next total resets it (see #build_balance).
     def derive_cash_balance_on_date_from_total(total_balance:, date:)
+      @cash_at_parity = account.balance_type == :investment && sync_cache.holdings_valued_at_parity?(date)
+
       if account.balance_type == :investment
         total_balance - holdings_value_for_date(date)
       elsif account.balance_type == :cash
@@ -101,8 +111,9 @@ class Balance::BaseCalculator
     # If holdings value goes from $100 -> $200 (change_holdings_value is $100)
     # And non-cash flows (i.e. "buys") for day are +$50 (net_buy_sell_value is $50)
     # That means value increased by $100, where $50 of that is due to the change in holdings value, and $50 is due to the buy/sell
+    # On an anchor day the whole change is an adjustment; see asset_adjustments_for_date.
     def market_value_change_on_date(date, flows)
-      return 0 unless account.balance_type == :investment
+      return 0 if account.balance_type != :investment || sync_cache.get_cash_anchor(date)
 
       start_of_day_holdings_value = holdings_value_for_date(date.prev_day)
       end_of_day_holdings_value = holdings_value_for_date(date)
@@ -113,19 +124,19 @@ class Balance::BaseCalculator
       change_holdings_value - net_buy_sell_value - asset_adjustments_for_date(date, flows)
     end
 
-    # Coverage reconciliations change units without creating market profit.
+    # An anchor re-bases the account, so the day's change in holdings is an
+    # adjustment rather than market profit.
     def asset_adjustments_for_date(date, flows)
       return 0 unless account.balance_type == :investment
 
       if sync_cache.get_cash_anchor(date)
-        return holdings_value_for_date(date) - holdings_value_for_date(date.prev_day) - flows[:non_cash_inflows] + flows[:non_cash_outflows]
+        holdings_value_for_date(date) - holdings_value_for_date(date.prev_day) - flows[:non_cash_inflows] + flows[:non_cash_outflows]
+      else
+        sync_cache.get_entries(date).select { |entry| entry.trade? && entry.entryable.balance_adjustment? }
+          .sum { |entry| asset_flow_value(entry) }
       end
-
-      sync_cache.get_entries(date).select { |entry| entry.trade? && entry.entryable.balance_adjustment? }
-        .sum { |entry| asset_flow_value(entry) }
     end
 
-    # Cash-neutral transfers still carry an asset value in the account currency.
     def asset_flow_value(entry)
       trade = entry.entryable
       trade.price_money.exchange_to(account.currency, date: entry.date, custom_rate: trade.exchange_rate).amount * trade.qty
@@ -133,7 +144,6 @@ class Balance::BaseCalculator
       0
     end
 
-    # Separate cash, quantity trades, income and cash-neutral asset transfers.
     def flows_for_date(date)
       entries = sync_cache.get_entries(date)
 
@@ -148,8 +158,10 @@ class Balance::BaseCalculator
       # Separate regular trades (buy/sell, affecting holdings) from income-only
       # trades (interest/dividend with qty=0, which are cash-only events and
       # must not produce spurious non_cash_outflows in the flow breakdown).
-      regular_trades = entries.select { |e| e.trade? && e.entryable.qty != 0 && !e.entryable.internal_movement? }
-      asset_transfers = entries.select { |e| e.trade? && e.entryable.internal_movement? && !e.entryable.balance_adjustment? }
+      regular_trades = entries.select { |e| e.trade? && e.entryable.qty != 0 }
+      asset_transfers = regular_trades.select do |entry|
+        entry.amount.zero? && entry.entryable.internal_movement? && !entry.entryable.balance_adjustment?
+      end
       income_trades   = entries.select { |e| e.trade? && e.entryable.qty == 0 }
 
       trade_cash_inflow_sum = regular_trades.select { |e| e.amount < 0 }.sum(&:amount)
@@ -232,7 +244,8 @@ class Balance::BaseCalculator
         cash_adjustments: args[:cash_adjustments] || 0,
         non_cash_adjustments: args[:non_cash_adjustments] || 0,
         net_market_flows: args[:net_market_flows] || 0,
-        flows_factor: flows_factor
+        flows_factor: flows_factor,
+        holdings_valued_at_parity: account.balance_type == :investment && (sync_cache.holdings_valued_at_parity?(date) || @cash_at_parity == true)
       )
     end
 end

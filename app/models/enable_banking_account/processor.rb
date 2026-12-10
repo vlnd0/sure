@@ -29,7 +29,6 @@ class EnableBankingAccount::Processor
         result = enable_banking_account.current_account.set_current_balance(
           anchor_balance,
           date: date,
-          provider_balance: true,
           reuse_explained_anchor: transactions_ok
         )
         raise ProcessingError.new("Failed to set current balance: #{result.error}") unless result.success?

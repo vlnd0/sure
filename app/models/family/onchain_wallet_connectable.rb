@@ -13,12 +13,12 @@ module Family::OnchainWalletConnectable
 
   # A family needs only one self-custody connection; every address it tracks
   # hangs off the same item.
-  def onchain_wallet_item
-    onchain_wallet_items.active.ordered.last
+  def onchain_wallet_item(lock: false)
+    onchain_wallet_items.active.ordered.lock(lock).last
   end
 
-  def onchain_wallet_item!
-    onchain_wallet_item || create_onchain_wallet_item!
+  def onchain_wallet_item!(lock: false)
+    onchain_wallet_item(lock: lock) || create_onchain_wallet_item!
   end
 
   def create_onchain_wallet_item!
@@ -27,17 +27,16 @@ module Family::OnchainWalletConnectable
     end
   end
 
-  # Count connected legacy and grouped wallets, excluding discovery-only drafts.
   def has_onchain_wallets?
-    onchain_wallet_items.active.joins(:onchain_wallet_accounts).exists? ||
-      BitcoinWalletAccount.linked.where(onchain_wallet_item: onchain_wallet_items.active).exists?
+    onchain_wallet_items.active.joins(:onchain_wallet_accounts).exists?
   end
 
   # True when an address is already tracked on this chain anywhere in the
   # family, which is what makes re-linking it a duplicate. Tracked means linked,
   # not merely present: a row whose account is gone syncs nothing and displays
   # nowhere, so counting it here would refuse the address with nothing to show
-  # for it.
+  # for it. A Bitcoin wallet's addresses count from discovery on, before the
+  # wallet is connected, so connecting it later cannot track an address twice.
   def onchain_address_linked?(chain, address)
     legacy = OnchainWalletAccount
       .where(onchain_wallet_item: onchain_wallet_items.active)

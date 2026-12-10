@@ -54,7 +54,6 @@ module Account::Anchorable
     result
   end
 
-  # Keep manual history visible when a linked provider publishes only positions.
   def history_start_date
     if linked? && balance_type == :investment && !position_tracking?
       Balance::LinkedInvestmentSeriesNormalizer.supported_history_start_date(self)
@@ -67,19 +66,16 @@ module Account::Anchorable
     end
   end
 
-  # Distinguish imported totals from manual valuations; providers that schedule
-  # their own account sync can defer it until all related accounts are processed.
   # `date` is the day the balance describes, for a provider whose figures are
   # as of a statement rather than of this moment; it defaults to today.
   # Pass schedule_sync: false when the caller schedules the account sync
   # itself, such as a provider sync that syncs its accounts afterwards.
   # Pass reuse_explained_anchor: false when the import was partial: the reading
   # is still recorded, but the ledger is not trusted to judge the old anchor.
-  def set_current_balance(balance, date: nil, provider_balance: false, schedule_sync: true, reuse_explained_anchor: true)
+  def set_current_balance(balance, date: nil, schedule_sync: true, reuse_explained_anchor: true)
     result = current_balance_manager.set_current_balance(
       balance,
       date: date,
-      provider_balance: provider_balance,
       reuse_explained_anchor: reuse_explained_anchor
     )
     sync_later if schedule_sync && result.success?
@@ -99,48 +95,45 @@ module Account::Anchorable
   end
 
   # The first cash-only anchor opts this account into shared forward accounting.
+  # Read fresh on every call: an anchor created through another instance of
+  # this account must take effect. Joins only this account's valuations, so it
+  # stays an indexed lookup rather than a scan of every cash anchor.
   def accounting_start_date
-    entries.valuations.where(entryable_id: Valuation.cash_anchor.select(:id)).minimum(:date)
+    valuations.cash_anchor.minimum("entries.date")
   end
 
-  # Retain earlier imported history, while explicit edits may rebuild it.
+  # A cash-anchored account rebuilds from the given date, or from its first
+  # anchor when none is given: many changes sync without a date, and an earlier
+  # ledger change reaches the anchor through its cash_entry_total. History
+  # before the anchor, including any imported, stays as recorded.
   def materialization_window(window_start_date = nil)
-    return window_start_date unless accounting_start_date
+    window_start_date || accounting_start_date
+  end
 
-    window_start_date || balances.where(currency: currency).maximum(:date) || accounting_start_date
+  def typed_balance_only?
+    !holdings.exists? && !entries.where.not(entryable_type: "Valuation").exists?
   end
 
   # Capture cash and its ledger baseline without reapplying earlier transactions.
+  # Both come from the ledger as it is now, not the cached cash_balance, so a
+  # movement not yet synced or dated after today is neither lost nor doubled.
   # Same-day total valuations yield to this new anchor until explicitly edited.
-  def create_cash_anchor!
-    entry = entries.valuations.find_by(date: Date.current, entryable_id: Valuation.cash_anchor.select(:id)) ||
-      entries.new(date: Date.current, entryable: Valuation.new(kind: :cash_anchor))
-    entry.assign_attributes(amount: cash_balance, currency: currency, name: I18n.t("valuations.cash_anchor", locale: family.locale))
-    entry.entryable.cash_entry_total = Balance::SyncCache.new(self).cash_entry_total(Date.current)
-    entry.save!
-    valuations.where.not(kind: "cash_anchor").joins(:entry).where(entries: { date: Date.current }).update_all(superseded_at: Time.current)
-    entry
-  end
-
-  # A full provider reports cash independently of the position publishers.
-  # Its ledger baseline is captured after all imported entries are available.
-  def apply_provider_balance!(balance:, cash_balance:, **attributes)
-    return update!(balance: balance, cash_balance: cash_balance, **attributes) unless accounting_start_date
-
-    update!(attributes) if attributes.any?
-    entry = entries.valuations.find_by(date: Date.current, entryable_id: Valuation.cash_anchor.select(:id)) ||
-      entries.new(date: Date.current, entryable: Valuation.new(kind: :cash_anchor))
-    entry.assign_attributes(amount: cash_balance, currency: currency, source: "provider_cash",
-      name: I18n.t("valuations.cash_anchor", locale: family.locale))
-    entry.entryable.cash_entry_total = nil
-    entry.save!
-    valuations.where.not(kind: "cash_anchor").joins(:entry).where(entries: { date: Date.current }).update_all(superseded_at: Time.current)
-    entry
-  end
-
-  # Provider import can replace the anchor while retaining this account instance.
-  def reset_current_anchor_cache!
-    @current_balance_manager = nil
+  # The account lock keeps a concurrent caller from adding a second anchor for
+  # the day, which nothing in the schema forbids: kind and date live in
+  # different tables.
+  def create_cash_anchor!(cash: nil)
+    with_lock do
+      date = Date.current
+      calculator = Balance::ForwardCalculator.new(self)
+      cash ||= calculator.calculate(as_of: date).last.cash_balance
+      entry = entries.valuations.find_by(date: date, entryable_id: Valuation.cash_anchor.select(:id)) ||
+        entries.new(date: date, entryable: Valuation.new(kind: :cash_anchor))
+      entry.assign_attributes(amount: cash, currency: currency, name: I18n.t("valuations.cash_anchor", locale: family.locale))
+      entry.entryable.cash_entry_total = calculator.cash_entry_total(date)
+      entry.save!
+      valuations.where.not(kind: "cash_anchor").joins(:entry).where(entries: { date: date }).update_all(superseded_at: Time.current)
+      entry
+    end
   end
 
   private

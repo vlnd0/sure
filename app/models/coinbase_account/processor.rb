@@ -126,7 +126,7 @@ class CoinbaseAccount::Processor
         "#{native_value} #{native_currency} (#{coinbase_account.current_balance} #{coinbase_account.currency})"
       )
 
-      account.apply_provider_balance!(
+      account.update!(
         balance: native_value,
         cash_balance: 0, # Crypto accounts have no cash, all value is in holdings
         currency: native_currency
@@ -163,7 +163,7 @@ class CoinbaseAccount::Processor
       # Fallback: Sum holdings values for this account
       account = coinbase_account.current_account
       if account.present?
-        today_holdings = account.holdings.where(date: Date.current)
+        today_holdings = account.holdings.where(date: Date.current, superseded: false)
         if today_holdings.any?
           return today_holdings.sum(:amount)
         end

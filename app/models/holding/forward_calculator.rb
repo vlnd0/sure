@@ -4,10 +4,11 @@ class Holding::ForwardCalculator
   attr_reader :account
 
   # Track journal basis before the requested window and carry dated untraded snapshots.
-  def initialize(account, security_ids: nil, window_start_date: nil)
+  def initialize(account, security_ids: nil, window_start_date: nil, position_start_dates: {})
     @account = account
     @security_ids = security_ids
     @window_start_date = window_start_date
+    @position_start_dates = position_start_dates
     @carry_holdings = account.accounting_start_date.present?
     # The lots of each security, which also give the weighted-average cost
     # basis, relieving sells so the figure stays correct after a position is
@@ -41,18 +42,17 @@ class Holding::ForwardCalculator
       holdings = []
 
       first_date = @window_start_date || account.start_date
-      # Splits before the window scale the seeded position like those inside it.
-      seed_trades = portfolio_cache.get_trades.select { |entry| entry.date < first_date }.group_by(&:date)
-      seed_split_dates = portfolio_cache.get_splits.map(&:ex_date).select { |date| date < first_date }
-      (seed_trades.keys | seed_split_dates).sort.each do |date|
-        current_portfolio = apply_trades(apply_splits(current_portfolio, date), seed_trades.fetch(date, []))
+      today = Date.current
+      # Seed lots through the day before the window without applying scheduled trades early.
+      account.start_date.upto([ first_date - 1, today ].min) do |date|
+        current_portfolio = apply_trades(apply_splits(current_portfolio, date), portfolio_cache.get_trades(date: date))
       end
 
-      first_date.upto(Date.current).each do |date|
+      first_date.upto(today).each do |date|
         trades = portfolio_cache.get_trades(date: date)
         next_portfolio = apply_trades(apply_splits(current_portfolio, date), trades)
+        apply_manual_cost_bases(next_portfolio, date)
         holdings.concat(build_holdings(next_portfolio, date))
-        holdings.concat(untraded_holdings(date)) if @carry_holdings
         current_portfolio = next_portfolio
       end
 
@@ -67,30 +67,54 @@ class Holding::ForwardCalculator
         use_holdings: @carry_holdings, carry_forward_prices: @carry_holdings)
     end
 
-    # Carry only snapshots already established on this date, preserving their
-    # basis metadata while repricing; complete-provider omissions stay omitted.
-    def untraded_holdings(date)
-      @untraded_snapshots ||= begin
-        traded_ids = account.trades.distinct.pluck(:security_id)
-        scope = account.holdings.where.not(security_id: traded_ids).order(:date)
-        scope = scope.where(security_id: @security_ids) if @security_ids
-        @active_provider_security_ids = account.current_holdings.pluck(:security_id).to_set
-        scope.to_a.group_by(&:security_id)
+    # An observation supplies its own day's position. Between observations,
+    # carry their quantities only until the journal first moves shares.
+    def snapshot_for(security_id, date)
+      snapshots = portfolio_cache.get_holdings(security_id)
+      return unless snapshots
+
+      # Carry the last complete read into quote-only days, even when a previously
+      # scheduled manual trade has come due. Earlier days replay the journal.
+      if @position_start_dates.any?
+        @published_snapshots ||= {}
+        published = @published_snapshots.fetch(security_id) do
+          @published_snapshots[security_id] = snapshots.reverse_each.find do |holding|
+            starts_on = @position_start_dates[holding.account_provider_id]
+            starts_on && holding.date.between?(starts_on, Date.current)
+          end
+        end
+        return published if published && date >= published.date
       end
 
-      @untraded_snapshots.filter_map do |security_id, snapshots|
-        index = snapshots.bsearch_index { |holding| holding.date > date }
-        snapshot = index ? (snapshots[index - 1] if index.positive?) : snapshots.last
-        next unless snapshot
-        next if snapshot.account_provider_id && !@active_provider_security_ids.include?(security_id)
+      index = snapshots.bsearch_index { |holding| holding.date > date } || snapshots.length
+      return if index.zero?
 
-        price = portfolio_cache.get_price(security_id, date, currency: snapshot.currency)
-        next unless price
+      snapshot = snapshots[index - 1]
+      # Position-only providers can restate prior quantities through journal corrections.
+      return if published && date >= @position_start_dates[published.account_provider_id]
 
-        Holding::HoldingData.new(account_id: account.id, security_id: security_id, date: date,
-          qty: snapshot.qty, price: price.price, currency: price.currency,
-          amount: snapshot.qty * price.price, snapshot: snapshot)
+      return snapshot if snapshot.date == date
+
+      @first_trade_dates ||= portfolio_cache.get_trades.each_with_object({}) do |entry, dates|
+        next if entry.entryable.qty.zero?
+
+        dates[entry.entryable.security_id] ||= entry.date
       end
+      first_trade_date = @first_trade_dates[security_id]
+      return if first_trade_date && first_trade_date <= date
+
+      snapshot
+    end
+
+    def build_snapshot_holding(snapshot, date)
+      security_id = snapshot.security_id
+      split_factor = portfolio_cache.split_factor_between(security_id, snapshot.date, date)
+      price = portfolio_cache.get_price(security_id, date, currency: snapshot.currency)&.price ||
+        Security::Split.unscale(snapshot.price, split_factor)
+      qty = @position_start_dates[snapshot.account_provider_id] ? snapshot.qty : Security::Split.scale(snapshot.qty, split_factor)
+      basis = Security::Split.unscale(snapshot.cost_basis, split_factor) if snapshot.cost_basis
+      Holding::HoldingData.new(account_id: account.id, security_id: security_id, date: date,
+        qty: qty, price: price, currency: snapshot.currency, amount: qty * price, cost_basis: basis, snapshot: snapshot)
     end
 
     def empty_portfolio
@@ -104,14 +128,14 @@ class Holding::ForwardCalculator
 
 
     def build_holdings(portfolio, date, price_source: nil)
-      portfolio.map do |security_id, qty|
+      portfolio.filter_map do |security_id, qty|
         next if @security_ids && !@security_ids.include?(security_id)
 
-        price = portfolio_cache.get_price(security_id, date, source: price_source)
+        snapshot = snapshot_for(security_id, date) if @carry_holdings
+        next build_snapshot_holding(snapshot, date) if snapshot
 
-        if price.nil?
-          next
-        end
+        price = portfolio_cache.get_price(security_id, date, source: price_source)
+        next unless price
 
         Holding::HoldingData.new(
           account_id: account.id,
@@ -120,11 +144,12 @@ class Holding::ForwardCalculator
           qty: qty,
           price: price.price,
           currency: price.currency,
+          price_at_parity: portfolio_cache.price_at_parity?(security_id, date, source: price_source),
           amount: qty * price.price,
           cost_basis: cost_basis_for(security_id, price.currency),
           cost_basis_unknown: cost_unknown?(security_id)
         )
-      end.compact
+      end
     end
 
     # A split takes effect at the open of its ex-date, before that day's trades,
@@ -184,6 +209,22 @@ class Holding::ForwardCalculator
       end
 
       portfolio
+    end
+
+    # A figure the user locked for a date is the basis of the units held at
+    # the end of it, including transferred-in units nothing else could cost.
+    # The position is unknown again only while a lot of unknown cost entered
+    # after the figure is still held.
+    def apply_manual_cost_bases(portfolio, date)
+      manual_cost_bases.each do |security_id, by_date|
+        lock = by_date[date]
+        qty = portfolio[security_id]
+        next unless lock && qty&.positive?
+
+        book = @lot_books[security_id]
+        restate_at_manual_cost_basis(book, lock, qty)
+        @transferred_security_ids.delete(security_id) if book.lots.all?(&:unit_cost)
+      end
     end
 
     # Returns the current cost basis for a security, or nil if nothing is held

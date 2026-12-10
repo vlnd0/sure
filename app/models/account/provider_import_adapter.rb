@@ -433,9 +433,7 @@ class Account::ProviderImportAdapter
   # @param cash_balance [BigDecimal, Numeric] Cash balance (for investment accounts)
   # @param source [String] Provider name (for logging/debugging)
   def update_balance(balance:, cash_balance: nil, source: nil)
-    return if account.accounting_start_date && account.balance_type == :investment && cash_balance.nil?
-
-    account.apply_provider_balance!(
+    account.update!(
       balance: balance,
       cash_balance: cash_balance || balance
     )
@@ -587,7 +585,11 @@ class Account::ProviderImportAdapter
         price: price,
         amount: amount,
         account_provider_id: account_provider_id,
-        external_id: external_id
+        external_id: external_id,
+        # The provider's own price replaces any calculated one priced at 1:1.
+        price_at_parity: false,
+        materialized: false,
+        superseded: false
       }
 
       corrections = corrections_from(carried, provider_security_id: security.id)
@@ -602,7 +604,11 @@ class Account::ProviderImportAdapter
       end
 
       # Only update cost_basis if reconciliation says to
-      if !corrections.key?(:cost_basis) && reconciled[:should_update]
+      if corrections.key?(:cost_basis)
+        # A copy of the user's lock, not a new statement of theirs: released
+        # with it, and never an anchor the calculators roll forward from.
+        attributes[:cost_basis_carried] = true
+      elsif reconciled[:should_update]
         attributes[:cost_basis] = reconciled[:cost_basis]
         attributes[:cost_basis_source] = reconciled[:cost_basis_source]
       end
@@ -637,7 +643,10 @@ class Account::ProviderImportAdapter
             updates = {
               qty: quantity,
               price: price,
-              amount: amount
+              amount: amount,
+              price_at_parity: false,
+              materialized: false,
+              superseded: false
             }
 
             # Reconcile cost_basis to respect priority hierarchy
@@ -720,8 +729,9 @@ class Account::ProviderImportAdapter
   # @param activity_label [String, nil] Investment activity label (e.g., "Buy", "Sell", "Reinvestment")
   # @param exchange_rate [BigDecimal, Numeric, nil] Optional provider-supplied FX rate into the account currency
   # @param fee [BigDecimal, Numeric, nil] Optional provider-reported transaction fee, already included in `amount`
+  # @param extra [Hash, nil] Optional provider-owned metadata to merge onto the trade
   # @return [Entry] The created entry with trade
-  def import_trade(security:, quantity:, price:, amount:, currency:, date:, name: nil, external_id: nil, source:, activity_label: nil, exchange_rate: nil, fee: nil)
+  def import_trade(security:, quantity:, price:, amount:, currency:, date:, name: nil, external_id: nil, source:, activity_label: nil, exchange_rate: nil, fee: nil, extra: nil)
     raise ArgumentError, "security is required" if security.nil?
     raise ArgumentError, "source is required" if source.blank?
 
@@ -753,19 +763,25 @@ class Account::ProviderImportAdapter
         raise ArgumentError, "Entry with external_id '#{external_id}' already exists with different entryable type: #{entry.entryable_type}"
       end
 
-      # Always update Trade attributes (works for both new and existing records)
+      # Serialize the metadata merge with the pledge reconciler's trade stamp.
+      entry.entryable.lock! if extra && entry.persisted?
+
+      # Always update Trade attributes (works for both new and existing records),
+      # except a label the user set by editing the trade.
+      label = activity_label || (quantity > 0 ? "Buy" : "Sell")
+      label = entry.entryable.investment_activity_label if entry.user_modified? && entry.entryable.investment_activity_label.present?
       trade_attributes = {
         security: security,
         qty: quantity,
         price: price,
         currency: currency,
-        investment_activity_label: activity_label || (quantity > 0 ? "Buy" : "Sell")
+        investment_activity_label: label
       }
       trade_attributes[:exchange_rate] = exchange_rate unless exchange_rate.nil?
       trade_attributes[:fee] = fee unless fee.nil?
 
-      entry.entryable.provider_importing = true
       entry.entryable.assign_attributes(trade_attributes)
+      entry.entryable.extra = entry.entryable.extra.merge(extra) if extra
 
       entry.assign_attributes(
         date: date,
@@ -774,7 +790,12 @@ class Account::ProviderImportAdapter
         name: trade_name
       )
 
-      entry.save!
+      begin
+        entry.entryable.provider_importing = true
+        entry.save!
+      ensure
+        entry.entryable.provider_importing = false
+      end
 
       # Coins arriving in a wallet are its deposits (GoalPledge.deposit_trade?).
       # After commit, because a wallet writes the trade inside its own

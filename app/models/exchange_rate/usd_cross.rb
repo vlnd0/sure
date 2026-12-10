@@ -12,13 +12,12 @@ class ExchangeRate::UsdCross
   # during a sync of many entries or holdings.
   MISS_TTL = 1.hour
 
-  def initialize(provider, provider_name: nil)
+  def initialize(provider)
     @provider = provider
-    @provider_name = provider_name
   end
 
-  # Rate[] dated like the X→USD leg, each multiplied by the latest USD→Y rate
-  # on or before that date. `error` is why the direct pair failed.
+  # Rate[] for dates with both USD legs. Callers can reuse a completed cross
+  # when a date has no matching quotes. `error` is why the direct pair failed.
   # [] when either side is USD, the provider itself is failing or cannot derive
   # a pair (see Provider::ExchangeRateConcept#usd_cross?), it has quoted
   # this pair before (so the failure is an outage, and a derived rate would
@@ -30,7 +29,7 @@ class ExchangeRate::UsdCross
     return [] if @provider.respond_to?(:usd_cross?) && !@provider.usd_cross?
     return [] if Rails.cache.exist?(miss_key(from, to, start_date, end_date))
     # A pair is derived until the provider has answered it once, so a transient failure before then keeps the rates derived at that point.
-    return [] if ExchangeRatePair.for_pair(from: from, to: to, provider_name: @provider_name).quoted_directly?
+    return [] if ExchangeRatePair.for_pair(from: from, to: to).quoted_directly?
 
     to_usd = leg(from, "USD", start_date, end_date)
     return miss(from, to, start_date, end_date) if to_usd.empty?
@@ -38,15 +37,13 @@ class ExchangeRate::UsdCross
     from_usd = leg("USD", to, start_date, end_date)
     return miss(from, to, start_date, end_date) if from_usd.empty?
 
-    second_index = -1
+    from_usd_by_date = from_usd.index_by(&:date)
     crossed = to_usd.filter_map do |first|
-      while second_index + 1 < from_usd.size && from_usd[second_index + 1].date <= first.date
-        second_index += 1
-      end
-      next if second_index.negative?
+      second = from_usd_by_date[first.date]
+      next unless second
 
       # Two tiny legs can multiply to under 5e-13, which rounds to a zero rate.
-      rate = (BigDecimal(first.rate.to_s) * BigDecimal(from_usd[second_index].rate.to_s)).round(12)
+      rate = (BigDecimal(first.rate.to_s) * BigDecimal(second.rate.to_s)).round(12)
       next unless ExchangeRate.valid_rate?(rate)
 
       Provider::ExchangeRateConcept::Rate.new(date: first.date, from: from, to: to, rate: rate)

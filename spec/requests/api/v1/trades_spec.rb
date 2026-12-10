@@ -123,13 +123,13 @@ RSpec.describe 'API V1 Trades', type: :request do
       produces 'application/json'
       parameter name: :page, in: :query, type: :integer, required: false,
                 description: 'Page number (default: 1)'
-      parameter name: :per_page, in: :query, type: :integer, required: false,
-                description: 'Items per page (default: 25, max: 100)'
-      parameter name: :account_id, in: :query, type: :string, required: false,
-                description: 'Filter by account ID'
+      parameter name: :per_page, in: :query, type: :integer, required: false, description: API_PER_PAGE_DESCRIPTION
+      parameter name: :account_id, in: :query, required: false,
+                description: 'Filter by account ID',
+                schema: { type: :string, format: :uuid }
       parameter name: :account_ids, in: :query, required: false,
                 description: 'Filter by multiple account IDs',
-                schema: { type: :array, items: { type: :string } }
+                schema: { type: :array, items: { type: :string, format: :uuid } }
       parameter name: :start_date, in: :query, required: false,
                 description: 'Filter trades from this date (inclusive)',
                 schema: { type: :string, format: :date }
@@ -181,6 +181,14 @@ RSpec.describe 'API V1 Trades', type: :request do
         schema '$ref' => '#/components/schemas/ErrorResponse'
 
         let(:start_date) { 'not-a-date' }
+
+        run_test!
+      end
+
+      response '422', 'invalid id filter' do
+        schema '$ref' => '#/components/schemas/ErrorResponse'
+
+        let(:account_id) { 'not-a-uuid' }
 
         run_test!
       end
@@ -734,6 +742,25 @@ RSpec.describe 'API V1 Trades', type: :request do
         schema '$ref' => '#/components/schemas/ErrorResponse'
 
         let(:id) { read_only_trade.id }
+
+        run_test!
+      end
+
+      response '422', 'trade belongs to a managed Bitcoin position' do
+        schema '$ref' => '#/components/schemas/ErrorResponse'
+
+        let(:id) do
+          crypto_account = Account.create!(family: family, owner: user, name: 'Bitcoin', balance: 0, currency: 'USD', accountable: Crypto.create!)
+          bitcoin = Security.create!(ticker: 'CRYPTO:BTC', name: 'Bitcoin', country_code: 'US')
+          record = Account::ProviderImportAdapter.new(crypto_account).import_trade(
+            security: bitcoin, quantity: 1, price: 20, amount: 20, currency: 'USD',
+            date: Date.current, source: 'demo')
+          item = family.onchain_wallet_items.create!(name: 'Wallets')
+          wallet = BitcoinWalletAccount.create!(account: crypto_account, security: bitcoin, onchain_wallet_item: item,
+            baseline_at: Time.current, status: :active)
+          wallet.create_account_provider!(account: crypto_account)
+          record.trade.id
+        end
 
         run_test!
       end

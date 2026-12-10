@@ -263,7 +263,7 @@ class ExchangeRate::Importer
 
     # The provider has no such pair, but it may still quote both USD legs.
     def usd_cross_rates(error)
-      ExchangeRate::UsdCross.new(exchange_rate_provider, provider_name: current_provider_name)
+      ExchangeRate::UsdCross.new(exchange_rate_provider)
         .rates(from: from, to: to, start_date: provider_fetch_start_date, end_date: end_date, error: error)
     end
 

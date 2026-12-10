@@ -49,7 +49,6 @@ class SnaptradeAccount::Processor
       account.set_current_balance(
         anchor_balance,
         date: date,
-        provider_balance: true,
         reuse_explained_anchor: activities_ok
       )
     end
@@ -65,7 +64,6 @@ class SnaptradeAccount::Processor
 
   private
 
-    # Calculate the provider total and preserve separately published account positions.
     def update_account_balance(account)
       # Calculate total balance and cash balance from SnapTrade data
       total_balance = calculate_total_balance

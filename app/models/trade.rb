@@ -37,9 +37,22 @@ class Trade < ApplicationRecord
   # same ownership-preserving rule.
   TRANSFER_LABEL = "Transfer".freeze
 
+  # The activity badge's "None" sends an empty string.
+  normalizes :investment_activity_label, with: ->(label) { label.presence }
+
   validates :qty, presence: true
   validates :price, :currency, presence: true
   validates :investment_activity_label, inclusion: { in: ACTIVITY_LABELS }, allow_nil: true
+
+  def self.quantity_as_of(security, date)
+    trades = where(security: security).joins(:entry).where(entries: { date: ..date }).group("entries.date").sum(:qty)
+    ratios = security.splits.where(ex_date: ..date).to_h { |split| [ split.ex_date, split.ratio ] }
+    (trades.keys | ratios.keys).sort.reduce(0.to_d) do |quantity, day|
+      # Trades on the ex-date are already in post-split units.
+      quantity = Security::Split.scale(quantity, ratios[day]) if ratios.key?(day)
+      quantity + trades.fetch(day, 0)
+    end
+  end
 
   def exchange_rate
     extra&.dig("exchange_rate")
@@ -89,9 +102,9 @@ class Trade < ApplicationRecord
   end
 
   validate :exchange_rate_must_be_valid
-  validate :position_provider_owns_quantity
   validate :lot_source_entry_must_be_a_lot_choice, if: -> { lot_source_entry_id_changed? && lot_source_entry_id }
   before_validation :drop_lot_source_entry, if: -> { lot_source_entry_id && !lot_source_entry_id_changed? && qty && !disposal? }
+  validate :position_provider_owns_quantity
 
   # Trade types for categorization
   def buy?
@@ -111,16 +124,6 @@ class Trade < ApplicationRecord
   # like a sale — same sign, same shape — and only the label tells them apart.
   def internal_movement?
     INTERNAL_MOVEMENT_LABELS.include?(investment_activity_label)
-  end
-
-  # Coverage corrections are adjustments rather than external asset flows.
-  def balance_adjustment?
-    extra&.dig("balance_adjustment") == true
-  end
-
-  # Keep explorer confirmation metadata separate from the cash entry's status.
-  def pending?
-    extra&.dig("bitcoin_wallet", "pending") == true
   end
 
   # The acquisitions this sale can name as the lot it sold from: buys and
@@ -144,6 +147,16 @@ class Trade < ApplicationRecord
     before_sale.or(acquisitions.where(id: attribute_in_database(:lot_source_entry_id))).chronological
   end
 
+  # Coverage corrections are adjustments rather than external asset flows.
+  def balance_adjustment?
+    extra&.dig("balance_adjustment") == true
+  end
+
+  # Keep explorer confirmation metadata separate from the cash entry's status.
+  def pending?
+    extra&.dig("bitcoin_wallet", "pending") == true
+  end
+
   class << self
     def build_name(type, qty, ticker)
       prefix = type == "buy" ? "Buy" : "Sell"
@@ -164,8 +177,9 @@ class Trade < ApplicationRecord
 
   # Set by callers that list many sales: what this sale took from each lot, as
   # HoldingLotDisposal.readable_by_sale gives it, or nil where there is no
-  # readable record and the basis comes from the holding snapshot. Clears the
-  # memo, so a sale measured before the preload does not keep its old figure.
+  # readable record: the basis then comes from the holding snapshot, or under
+  # fifo is unknown. Clears the memo, so a sale measured before the preload
+  # does not keep its old figure.
   def preloaded_lot_disposals=(value)
     @preloaded_lot_disposals = value
     remove_instance_variable(:@realized_gain_loss) if defined?(@realized_gain_loss)
@@ -175,6 +189,7 @@ class Trade < ApplicationRecord
   # reads one preloaded set instead of a query per foreign disposal. Keyed
   # `[from, to, date]`.
   #
+  # A key present with nil means the rate was looked for and does not exist.
   # NOT authoritative when a key is absent, unlike preloaded_holdings: a caller
   # that preloads rates without preloading holdings leaves the basis side
   # unknowable without a query, so the preload keys it on the account's
@@ -226,6 +241,8 @@ class Trade < ApplicationRecord
       )
       .to_h { |rate| [ [ rate.from_currency, rate.to_currency, rate.date ], rate.rate ] }
 
+    wanted.each { |key| rates[key] = nil unless rates.key?(key) }
+
     trades.each { |trade| trade.preloaded_exchange_rates = rates }
   end
 
@@ -263,19 +280,32 @@ class Trade < ApplicationRecord
       ) AS basis
     SQL
 
-    # A sale is measured against its holding's average cost, which for a
-    # position without a stored basis is two or more queries each.
-    Holding.preload_avg_costs(holdings)
-
     by_entry = holdings.index_by { |holding| holding["basis_for_entry_id"] }
     trades.each { |trade| trade.preloaded_holdings = Array(by_entry[trade.entry.id]) }
   end
 
+  # What #realized_gain_loss reads, for a whole set of sales: each sale's
+  # basis snapshot, the lots each fifo sale consumed, and the proceeds-to-basis
+  # rates. The count of queries is fixed only for sales priced from a lot
+  # record or a snapshot that stores its cost basis; a sale whose snapshot
+  # stores none replays its trades on its own (Holding#avg_cost_before), a few
+  # queries each. Snapshots go first, because the rate preload keys on the
+  # currency the position is carried in.
+  def self.preload_realized_gains(trades)
+    return if trades.empty?
+
+    preload_basis_holdings(trades)
+    lot_disposals = HoldingLotDisposal.readable_by_sale(trades)
+    trades.each { |trade| trade.preloaded_lot_disposals = lot_disposals[trade.entry.id] }
+    preload_exchange_rates(trades)
+  end
+
   # The currency this disposal's basis is carried in, where it can be answered
-  # without a query. `Holding#avg_cost` is Money in the HOLDING's own currency,
-  # which is not always the account's, and that is what the proceeds are
-  # converted into. nil when holdings were not preloaded: the preloader above
-  # must not issue the queries it exists to avoid.
+  # without a query. The basis (`Holding#stored_avg_cost` or
+  # `Holding#avg_cost_before`) is Money in the HOLDING's own currency, which is
+  # not always the account's, and that is what the proceeds are converted into.
+  # nil when holdings were not preloaded: the preloader above must not issue
+  # the queries it exists to avoid.
   def preloaded_basis_currency
     return nil unless defined?(@preloaded_holdings)
 
@@ -317,16 +347,6 @@ class Trade < ApplicationRecord
 
   private
 
-    # Editing the Trade directly must enforce the same ownership guard as Entry.
-    def position_provider_owns_quantity
-      return if provider_importing || new_record?
-      return unless entry && entry.account
-      return unless new_record? || qty_changed? || security_id_changed?
-      return unless entry.date && entry.account.provider_managed_security?(security_id, date: entry.date)
-
-      errors.add(:security, :managed_position)
-    end
-
     # Acquisitions whose lot is now empty and was emptied before this sale:
     # no sale dated on or after it took anything from the lot.
     #
@@ -361,6 +381,19 @@ class Trade < ApplicationRecord
         scope.where("(entries.date, entries.created_at) >= (:date, :created_at)",
                     date: entry.date, created_at: Time.current)
       end
+    end
+
+    # Editing the Trade directly must enforce the same ownership guard as Entry.
+    def position_provider_owns_quantity
+      return if provider_importing || new_record?
+      return unless entry && entry.account
+      return if entry.manual_quantity_neutral_fee?(self)
+      return unless qty_changed? || security_id_changed? || price_changed? || fee_changed? || investment_activity_label_changed? || lot_source_entry_id_changed?
+      ids = [ security_id, security_id_in_database ].compact.uniq
+      dates = [ entry.date, entry.date_in_database ].compact.uniq
+      return unless ids.product(dates).any? { |id, date| entry.account.provider_managed_security?(id, date: date) }
+
+      errors.add(:base, I18n.t("bitcoin_wallet.managed_position"))
     end
 
     def exchange_rate_must_be_valid
@@ -491,28 +524,25 @@ class Trade < ApplicationRecord
     # the rate, and its absence is a fact to report rather than a 1.0 nobody
     # can see.
     #
-    # A rate that is present but not positive is absent for this purpose.
-    # `ExchangeRate` validates presence only -- neither the model nor the
-    # column requires a positive number -- so a provider or an import can leave
-    # a 0 behind, and multiplying by it books the disposal as a total loss the
-    # user never made. A negative one is worse: it flips the sign. Both are the
-    # missing-rate case wearing a number, and reporting no figure is the whole
-    # point of the paragraph above.
+    # A rate that is present but not positive is absent for this purpose. The
+    # table refuses one, but a preloaded map is handed in. Multiplying by 0
+    # books the disposal as a total loss the user never made, and a negative
+    # flips the sign.
     def converted_to_basis_currency(proceeds, basis_currency)
       from = proceeds.currency.iso_code
       to = basis_currency.iso_code
       return proceeds if from == to
 
-      rate = preloaded_rate(from, to) ||
-             ExchangeRate.find_by(from_currency: from, to_currency: to, date: entry.date)&.rate
+      rate = exchange_rate_on_entry_date(from, to)
       return nil unless rate.to_d.positive?
 
       Money.new(proceeds.amount * rate, to)
     end
 
-    def preloaded_rate(from, to)
-      return nil unless defined?(@preloaded_exchange_rates)
+    def exchange_rate_on_entry_date(from, to)
+      key = [ from, to, entry.date ]
+      return @preloaded_exchange_rates[key] if @preloaded_exchange_rates&.key?(key)
 
-      (@preloaded_exchange_rates || {})[[ from, to, entry.date ]]
+      ExchangeRate.find_by(from_currency: from, to_currency: to, date: entry.date)&.rate
     end
 end

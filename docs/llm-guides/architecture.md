@@ -59,18 +59,24 @@ For a depository account this is cash; for an investment account it includes cas
 and holdings value. A holding records an account's quantity and price of a
 [Security](../../app/models/security.rb) on a date. [Balance::Materializer](../../app/models/balance/materializer.rb)
 materializes holdings through [Holding::Materializer](../../app/models/holding/materializer.rb)
-before calculating balance history.
+before calculating balance history. For a cash-anchored account, one position
+per security and date feeds both balances and portfolio reports. If currencies
+overlap, prefer the provider snapshot, then another observation, then a
+calculated row. Within the same source rank prefer the account currency, then
+sort by currency code. A zero in the chosen row closes the position. When a
+rebuild changes the currency of a calculated position, its previous row is
+superseded so its stored cost override can be restored if that currency returns.
 
 Entry delegates to one of the three [Entryable types](../../app/models/entryable.rb),
 with a date, amount and currency:
 
 - [Valuation](../../app/models/valuation.rb) is an absolute account value or debt
   at a date, not an income or expense. A `cash_anchor` records only the absolute
-  cash component when an account begins position tracking. Its `cash_entry_total`
-  retains the ledger baseline so later manual edits and imports are reflected
-  without counting preconnection cash movements twice. A same-day older total
-  valuation can be marked `superseded_at`; monetary edits or an explicit new
-  reconciliation reactivate it. Notes alone do not change its precedence.
+  cash component on a date; from then on the account keeps forward accounting.
+  Its `cash_entry_total` retains the ledger baseline, so later edits to earlier
+  cash movements apply through the anchor without counting them twice. A same-day
+  older total valuation is marked `superseded_at`; monetary edits or an explicit
+  new reconciliation reactivate it. Notes alone do not change its precedence.
 - [Transaction](../../app/models/transaction.rb) changes the account balance and
   can have a category, merchant and tags; rules can enrich or classify it.
 - [Trade](../../app/models/trade.rb) represents a security movement with quantity
@@ -108,20 +114,6 @@ internal accounts and entries through [Account::ProviderImportAdapter](../../app
 provider records. [Import](../../app/models/import.rb) supports manual import
 sessions, including CSV mapping and transformations. Plaid is one of many supported
 provider integrations.
-
-A provider adapter can declare `position_only?`, `managed_security_ids` and
-`position_start_date`. Such a connection publishes authoritative current units
-for its securities while shared holding and balance materializers calculate the
-mixed account. It does not make unrelated manual entries read-only. Preserve
-authoritative current quantities when repricing, and derive corrected historical
-quantities from the journal for RBF/reorgs. Manual holdings without a complete
-journal can contribute explicit cash-neutral quantity reconciliations.
-
-Provider processors should use `Account#apply_provider_balance!` when they know
-the cash component, or `set_current_balance(..., provider_balance: true)` for a
-reported provider portfolio total. On position-tracked accounts, shared
-materialization captures the provider cash baseline after imported entries and
-holdings are available, instead of overwriting the entire mixed account.
 
 [Syncable](../../app/models/concerns/syncable.rb) schedules background syncs and
 [Sync](../../app/models/sync.rb) records their state, hierarchy and errors.

@@ -8,7 +8,7 @@ module BitcoinWalletTestHelper
   CHANGE = "bc1q8c6fshw2dlwun7ekn9qwf37cu2rn755upcp6el"
 
   class FakeProvider
-    attr_accessor :summaries, :transactions, :statuses, :truncated
+    attr_accessor :summaries, :transactions, :statuses, :truncated, :blocks, :block_transactions
     attr_reader :reads
 
     # Keep deterministic explorer data and an address-read log without HTTP.
@@ -16,6 +16,8 @@ module BitcoinWalletTestHelper
       @summaries = {}
       @transactions = {}
       @statuses = {}
+      @blocks = {}
+      @block_transactions = {}
       @truncated = false
       @reads = []
     end
@@ -45,10 +47,18 @@ module BitcoinWalletTestHelper
 
     # Respect history/mempool inclusion flags when serving fixture transactions;
     # fixture history is already bounded and does not require network pagination.
-    def get_wallet_transactions(address, since: nil, include_history: true, include_mempool: true)
+    def get_wallet_transactions(address, baseline_block_height: nil, include_history: true, include_mempool: true)
       transactions.fetch(address, []).select do |tx|
         tx.dig("status", "confirmed") ? include_history : include_mempool
       end
+    end
+
+    def get_block(hash)
+      blocks.fetch(hash) { { "height" => tip_height } }
+    end
+
+    def each_block_transaction(hash, _count, &block)
+      block_transactions.fetch(hash).each(&block)
     end
 
     # Return an explicit fixture status, or nil to model an evicted transaction.

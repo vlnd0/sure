@@ -1,46 +1,17 @@
 # frozen_string_literal: true
 
 class ProviderConnectionStatus
-  PROVIDERS = [
-    { key: "financekit", type: "FinancekitItem", association: :financekit_items, accounts: :financekit_account_lineages },
-    { key: "akahu", type: "AkahuItem", association: :akahu_items, accounts: :akahu_accounts },
-    { key: "up", type: "UpItem", association: :up_items, accounts: :up_accounts },
-    { key: "monobank", type: "MonobankItem", association: :monobank_items, accounts: :monobank_accounts },
-    { key: "fio", type: "FioItem", association: :fio_items, accounts: :fio_accounts },
-    { key: "plaid", type: "PlaidItem", association: :plaid_items, accounts: :plaid_accounts },
-    { key: "simplefin", type: "SimplefinItem", association: :simplefin_items, accounts: :simplefin_accounts },
-    { key: "lunchflow", type: "LunchflowItem", association: :lunchflow_items, accounts: :lunchflow_accounts },
-    { key: "enable_banking", type: "EnableBankingItem", association: :enable_banking_items, accounts: :enable_banking_accounts },
-    { key: "truelayer", type: "TruelayerItem", association: :truelayer_items, accounts: :truelayer_accounts },
-    { key: "coinbase", type: "CoinbaseItem", association: :coinbase_items, accounts: :coinbase_accounts },
-    { key: "binance", type: "BinanceItem", association: :binance_items, accounts: :binance_accounts },
-    { key: "kraken", type: "KrakenItem", association: :kraken_items, accounts: :kraken_accounts },
-    { key: "coinspot", type: "CoinspotItem", association: :coinspot_items, accounts: :coinspot_accounts },
-    { key: "onchain_wallet", type: "OnchainWalletItem", association: :onchain_wallet_items, accounts: :onchain_wallet_accounts },
-    { key: "coinstats", type: "CoinstatsItem", association: :coinstats_items, accounts: :coinstats_accounts },
-    { key: "snaptrade", type: "SnaptradeItem", association: :snaptrade_items, accounts: :snaptrade_accounts, linked_accounts: :linked_accounts },
-    { key: "ibkr", type: "IbkrItem", association: :ibkr_items, accounts: :ibkr_accounts },
-    { key: "mercury", type: "MercuryItem", association: :mercury_items, accounts: :mercury_accounts },
-    { key: "brex", type: "BrexItem", association: :brex_items, accounts: :brex_accounts },
-    { key: "sophtron", type: "SophtronItem", association: :sophtron_items, accounts: :sophtron_accounts },
-    { key: "indexa_capital", type: "IndexaCapitalItem", association: :indexa_capital_items, accounts: :indexa_capital_accounts },
-    { key: "trading212", type: "Trading212Item", association: :trading212_items, accounts: :trading212_accounts },
-    { key: "trade_republic", type: "TradeRepublicItem", association: :trade_republic_items, accounts: :trade_republic_accounts },
-    { key: "questrade", type: "QuestradeItem", association: :questrade_items, accounts: :questrade_accounts },
-    { key: "sharesight", type: "SharesightItem", association: :sharesight_items, accounts: :sharesight_accounts },
-    { key: "redbark", type: "RedbarkItem", association: :redbark_items, accounts: :redbark_accounts },
-    { key: "wise", type: "WiseItem", association: :wise_items, accounts: :wise_accounts }
-  ].freeze
+  PROVIDERS = Provider::Factory.connection_declarations.freeze
 
   class << self
-    def for_family(family)
+    def for_family(family, viewer: nil)
       PROVIDERS.flat_map do |provider|
         relation = family.public_send(provider[:association])
         items = relation.includes(association_includes_for(relation, provider)).ordered.to_a
         sync_contexts = sync_contexts_for(provider[:type], items)
 
         items.map do |item|
-          new(provider, item, sync_contexts.fetch(item.id, {})).to_h
+          new(provider, item, sync_contexts.fetch(item.id, {}), viewer).to_h
         end
       end
     end
@@ -85,10 +56,11 @@ class ProviderConnectionStatus
       end
   end
 
-  def initialize(provider, item, sync_context = {})
+  def initialize(provider, item, sync_context = {}, viewer = nil)
     @provider = provider
     @item = item
     @sync_context = sync_context
+    @viewer = viewer
   end
 
   # Expose safe connection counts and sync metadata without wallet keys or address lists.
@@ -115,7 +87,7 @@ class ProviderConnectionStatus
 
   private
 
-    attr_reader :provider, :item, :sync_context
+    attr_reader :provider, :item, :sync_context, :viewer
 
     def credentials_configured?
       item_boolean(:credentials_configured?)
@@ -189,11 +161,7 @@ class ProviderConnectionStatus
 
       @provider_account_records ||= begin
         records = item.public_send(provider[:accounts]).to_a
-        if item.is_a?(OnchainWalletItem)
-          wallets = item.bitcoin_wallet_accounts
-          wallets = wallets.where(account_id: Current.user.accessible_accounts.select(:id)) if Current.user
-          records += wallets.to_a
-        end
+        records += visible_bitcoin_wallets if item.is_a?(OnchainWalletItem)
         records
       end
     end
@@ -201,9 +169,7 @@ class ProviderConnectionStatus
     # Return freshness and counts for accessible wallet accounts only. Neither
     # extended public keys nor the underlying address lists enter the status API.
     def bitcoin_wallet_payload
-      wallets = item.bitcoin_wallet_accounts
-      wallets = wallets.where(account_id: Current.user.accessible_accounts.select(:id)) if Current.user
-      wallets = wallets.to_a
+      wallets = visible_bitcoin_wallets
       address_counts = BitcoinWalletAddress.where(bitcoin_wallet_account_id: wallets.map(&:id)).group(:bitcoin_wallet_account_id).count
       source_counts = BitcoinWalletSource.where(bitcoin_wallet_account_id: wallets.map(&:id)).group(:bitcoin_wallet_account_id).count
       wallets.map do |wallet|
@@ -212,6 +178,14 @@ class ProviderConnectionStatus
           address_count: address_counts.fetch(wallet.id, 0), source_count: source_counts.fetch(wallet.id, 0),
           last_synced_at: wallet.last_synced_at, stale: wallet.stale?, history_truncated: wallet.history_truncated?
         }
+      end
+    end
+
+    def visible_bitcoin_wallets
+      @visible_bitcoin_wallets ||= begin
+        wallets = item.bitcoin_wallet_accounts.includes(:account_provider)
+        wallets = wallets.where(account_id: viewer.accessible_accounts.select(:id)) if viewer
+        wallets.to_a
       end
     end
 
@@ -266,6 +240,9 @@ class ProviderConnectionStatus
     end
 
     def latest_completed_sync_stats
+      # Item-wide on-chain stats include wallets outside the viewer's account scope.
+      return {} if viewer && provider[:key] == "onchain_wallet"
+
       stats = latest_completed_sync&.sync_stats
       return stats.stringify_keys if stats.is_a?(Hash)
       return {} unless stats.is_a?(String)

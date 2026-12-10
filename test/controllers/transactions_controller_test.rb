@@ -1,8 +1,10 @@
 require "test_helper"
+require "support/bitcoin_wallet_test_helper"
 
 class TransactionsControllerTest < ActionDispatch::IntegrationTest
   include EntryableResourceInterfaceTest, EntriesTestHelper
   include ActionView::RecordIdentifier
+  include BitcoinWalletTestHelper
 
   setup do
     sign_in @user = users(:family_admin)
@@ -19,6 +21,95 @@ class TransactionsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#transactions-search turbo-frame#transaction-filters[loading=lazy][src=?]",
                   filters_transactions_path(q: { merchants: [ "Amazon" ] })
     assert_select "input[type=checkbox][name='q[merchants][]']", count: 0
+  end
+
+  test "index counts its pages without joining entries twice" do
+    queries = []
+    ActiveSupport::Notifications.subscribed(->(*, payload) { queries << payload[:sql] }, "sql.active_record") do
+      get transactions_url
+    end
+
+    assert_response :success
+    page_count = queries.find { |sql| sql.start_with?('SELECT COUNT(*) FROM "transactions"') }
+    assert page_count, "expected the page count query"
+    assert_equal 1, page_count.scan('JOIN "entries"').size, page_count
+  end
+
+  test "index keeps active filters in the search form until the filter menu loads" do
+    get transactions_url(q: { categories: [ "Food & Drink", "Income" ], start_date: "2026-10-01" })
+
+    assert_response :success
+    assert_select "#transactions-search turbo-frame#transaction-filters" do
+      assert_select "input[type=hidden][name='q[categories][]'][value=?]", "Food & Drink", count: 1
+      assert_select "input[type=hidden][name='q[categories][]'][value=?]", "Income", count: 1
+      assert_select "input[type=hidden][name='q[start_date]'][value=?]", "2026-10-01", count: 1
+    end
+  end
+
+  test "index keeps the amount filter pair but not the search text in the unloaded filter menu" do
+    get transactions_url(q: { search: "coffee", amount: "50", amount_operator: "greater" })
+
+    assert_response :success
+    assert_select "#transactions-search turbo-frame#transaction-filters" do
+      assert_select "input[type=hidden][name='q[amount]'][value=?]", "50", count: 1
+      assert_select "input[type=hidden][name='q[amount_operator]'][value=?]", "greater", count: 1
+      assert_select "input[name='q[search]']", count: 0
+    end
+    assert_select "#transactions-search input[name='q[search]']", count: 1
+  end
+
+  test "index renders no hidden filter inputs when no filter is active" do
+    get transactions_url
+
+    assert_response :success
+    assert_select "#transactions-search turbo-frame#transaction-filters input", count: 0
+  end
+
+  test "index submits an active budget filter once, outside the unloaded filter menu" do
+    budget = budgets(:one)
+
+    get transactions_url(q: { budget_id: budget.id, start_date: "2026-10-01" })
+
+    assert_response :success
+    assert_select "#transactions-search input[name='q[budget_id]']", count: 1
+    assert_select "#transactions-search turbo-frame#transaction-filters input[name='q[budget_id]']", count: 0
+    assert_select "#transactions-search turbo-frame#transaction-filters input[name='q[start_date]']", count: 1
+  end
+
+  test "a budget filter shows as a badge, rides along with the search form and clears like any other" do
+    budget = budgets(:one)
+
+    get transactions_url(q: { budget_id: budget.id })
+
+    assert_response :success
+    assert_select "#transaction-search-filters li", text: /Budget: #{Regexp.escape(budget.name)}/
+    assert_select "#transactions-search input[type=hidden][name='q[budget_id]'][value=?]", budget.id
+
+    delete clear_filter_transactions_url(param_key: "budget_id", param_value: budget.id, q: { budget_id: budget.id })
+
+    assert_redirected_to transactions_url(filter_cleared: "1")
+  end
+
+  test "a budget filter for a budget the user cannot see is dropped" do
+    family = @user.family
+    family.update!(personal_budgets: true)
+    month = 2.months.ago
+    hidden_budget = family.budgets.create!(user: users(:family_member), start_date: month.beginning_of_month.to_date,
+      end_date: month.end_of_month.to_date, budgeted_spending: 100, currency: "USD")
+    pending = create_transaction(account: accounts(:depository), amount: 25, date: month.to_date, name: "Synthetic pending row")
+    pending.transaction.update!(extra: { plaid: { pending: true } })
+
+    get transactions_url(q: { budget_id: hidden_budget.id, start_date: month.beginning_of_month.to_date, end_date: month.end_of_month.to_date })
+
+    assert_response :success
+    assert_select "#transaction-search-filters li", text: /Budget:/, count: 0
+    assert_select "#transactions-search input[name='q[budget_id]']", count: 0
+    assert response.body.include?("Synthetic pending row"), "the unscoped list still shows the pending row"
+
+    get transactions_url(q: { budget_id: "not-a-budget" })
+
+    assert_response :success
+    assert_select "#transactions-search input[name='q[budget_id]']", count: 0
   end
 
   test "show disables the calculator and operator buttons of a locked amount" do
@@ -1214,13 +1305,14 @@ end
     totals = OpenStruct.new(
       count: 1,
       excluded_scheduled_count: 0,
+      transfer_count: 0,
       expense_money: Money.new(10000, "USD"),
       income_money: Money.new(0, "USD"),
       transfer_inflow_money: Money.new(0, "USD"),
       transfer_outflow_money: Money.new(0, "USD")
     )
 
-    Transaction::Search.expects(:new).with(family, filters: {}, accessible_account_ids: [ account.id ]).returns(search)
+    Transaction::Search.expects(:new).with(family, filters: {}, accessible_account_ids: [ account.id ], budget: nil).returns(search)
     search.expects(:totals).once.returns(totals)
 
     get transactions_url
@@ -1239,13 +1331,14 @@ end
     totals = OpenStruct.new(
       count: 1,
       excluded_scheduled_count: 0,
+      transfer_count: 0,
       expense_money: Money.new(10000, "USD"),
       income_money: Money.new(0, "USD"),
       transfer_inflow_money: Money.new(0, "USD"),
       transfer_outflow_money: Money.new(0, "USD")
     )
 
-    Transaction::Search.expects(:new).with(family, filters: { "categories" => [ "Food" ], "types" => [ "expense" ] }, accessible_account_ids: [ account.id ]).returns(search)
+    Transaction::Search.expects(:new).with(family, filters: { "categories" => [ "Food" ], "types" => [ "expense" ] }, accessible_account_ids: [ account.id ], budget: nil).returns(search)
     search.expects(:totals).once.returns(totals)
 
     get transactions_url(q: { categories: [ "Food" ], types: [ "expense" ] })
@@ -1263,19 +1356,64 @@ end
     totals = OpenStruct.new(
       count: 2,
       excluded_scheduled_count: 0,
+      transfer_count: 2,
       expense_money: Money.new(0, "USD"),
       income_money: Money.new(0, "USD"),
       transfer_inflow_money: Money.new(5000, "USD"),
       transfer_outflow_money: Money.new(3000, "USD")
     )
 
-    Transaction::Search.expects(:new).with(family, filters: { "types" => [ "transfer" ] }, accessible_account_ids: [ account.id ]).returns(search)
+    Transaction::Search.expects(:new).with(family, filters: { "types" => [ "transfer" ] }, accessible_account_ids: [ account.id ], budget: nil).returns(search)
     search.expects(:totals).once.returns(totals)
 
     get transactions_url(q: { types: [ "transfer" ] })
     assert_response :success
     assert_select "#total-income", text: totals.transfer_inflow_money.format
     assert_select "#total-expense", text: totals.transfer_outflow_money.format
+  end
+
+  test "keeps inflow/outflow labels when every matching transfer is excluded" do
+    family = families(:empty)
+    sign_in users(:empty)
+    account = family.accounts.create! name: "Test", balance: 0, currency: "USD", accountable: Depository.new
+    create_transaction(account: account, amount: -100, kind: "funds_movement", excluded: true)
+
+    get transactions_url(q: { types: [ "transfer" ] })
+
+    assert_response :success
+    assert_select "#total-transactions", text: "1"
+    assert_select "p.text-secondary", text: I18n.t("transactions.summary.inflow")
+    assert_select "p.text-secondary", text: I18n.t("transactions.summary.outflow")
+    assert_select "p.text-secondary", text: I18n.t("transactions.summary.income"), count: 0
+    assert_select "#total-income", text: Money.new(0, "USD").format
+  end
+
+  test "keeps income/expenses labels when the only non-transfer entry is excluded" do
+    family = families(:empty)
+    sign_in users(:empty)
+    account = family.accounts.create! name: "Test", balance: 0, currency: "USD", accountable: Depository.new
+    create_transaction(account: account, amount: 80, kind: "standard", excluded: true)
+    create_transaction(account: account, amount: -100, kind: "funds_movement")
+
+    get transactions_url
+
+    assert_response :success
+    assert_select "p.text-secondary", text: I18n.t("transactions.summary.income")
+    assert_select "p.text-secondary", text: I18n.t("transactions.summary.expenses")
+    assert_select "p.text-secondary", text: I18n.t("transactions.summary.inflow"), count: 0
+  end
+
+  test "keeps income/expenses labels when the search matches nothing" do
+    family = families(:empty)
+    sign_in users(:empty)
+    family.accounts.create! name: "Test", balance: 0, currency: "USD", accountable: Depository.new
+
+    get transactions_url(q: { types: [ "transfer" ] })
+
+    assert_response :success
+    assert_select "#total-transactions", text: "0"
+    assert_select "p.text-secondary", text: I18n.t("transactions.summary.income")
+    assert_select "p.text-secondary", text: I18n.t("transactions.summary.inflow"), count: 0
   end
 
   test "mark_as_recurring creates a manual recurring transaction" do
@@ -2025,6 +2163,21 @@ end
 
     patch reconcile_transaction_path(entry.transaction)
     assert_equal "unreconciled", entry.reload.reconciled_status
+  end
+
+  test "reconcile keeps manual cash controls on an account tracking Bitcoin" do
+    @user.family.update!(manual_reconciliation: true)
+    wallet = build_bitcoin_wallet(status: :active)
+    wallet.create_account_provider!(account: wallet.account)
+    entry = create_transaction(account: wallet.account, amount: 50)
+
+    patch reconcile_transaction_path(entry.transaction)
+    assert_redirected_to transactions_path
+    assert_equal "cleared", entry.reload.reconciled_status
+
+    patch reconcile_all_account_path(wallet.account), params: { reconciled_status: "reconciled" }
+    assert_redirected_to account_path(wallet.account)
+    assert_equal "reconciled", entry.reload.reconciled_status
   end
 
   test "reconcile records a debug log entry when the status update fails" do

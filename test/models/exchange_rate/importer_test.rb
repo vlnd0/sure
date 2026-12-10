@@ -419,7 +419,7 @@ class ExchangeRate::ImporterTest < ActiveSupport::TestCase
     assert_not ExchangeRate.exists?(from_currency: "XYZ", to_currency: "BTC")
   end
 
-  test "imports a USD cross and carries the latest USD quote over a gap" do
+  test "imports a cross from same-day USD legs and carries the cross over a gap" do
     ExchangeRate.delete_all
     window = { start_date: get_provider_fetch_start_date(1.day.ago.to_date), end_date: Date.current }
 
@@ -442,7 +442,7 @@ class ExchangeRate::ImporterTest < ActiveSupport::TestCase
     ).import_provider_rates
 
     rates = ExchangeRate.where(from_currency: "KZT", to_currency: "RUB").order(:date).pluck(:rate).map(&:to_f)
-    assert_equal [ 0.16, 0.176 ], rates
+    assert_equal [ 0.16, 0.16 ], rates
     assert_equal 2, ExchangeRate.where(from_currency: "RUB", to_currency: "KZT").count
   end
 
@@ -494,14 +494,12 @@ class ExchangeRate::ImporterTest < ActiveSupport::TestCase
 
   test "does not derive a pair the provider has quoted before from its USD legs" do
     ExchangeRate.delete_all
-    ExchangeRate.stubs(:provider_name).returns("frankfurter")
-    ExchangeRatePair.record_direct_quote(from: "KZT", to: "RUB", provider_name: "yahoo_finance")
+    ExchangeRatePair.record_direct_quote(from: "KZT", to: "RUB")
 
     @provider.expects(:fetch_exchange_rates).once.returns(provider_error_response(StandardError.new("timeout")))
 
     ExchangeRate::Importer.new(
       exchange_rate_provider: @provider,
-      provider_name: "yahoo_finance",
       from: "KZT",
       to: "RUB",
       start_date: Date.current,

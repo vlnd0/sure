@@ -2,6 +2,12 @@
 
 class BitcoinWalletAccount < ApplicationRecord
   include Syncable
+
+  ROUTINE_LOOKAHEAD = 20
+  FULL_RESCAN_INTERVAL = 1.day
+  # Tickers a wallet may track.
+  BTC_TICKER = /\A(?:CRYPTO:)?(?:BTC|XBT)(?:-?USD)?\z/
+
   belongs_to :onchain_wallet_item
   belongs_to :account
   belongs_to :security
@@ -16,27 +22,27 @@ class BitcoinWalletAccount < ApplicationRecord
   validate :eligible_account
   scope :linked, -> { joins(:account_provider) }
 
-  # Return the latest complete confirmed-plus-mempool balance in BTC, using
-  # decimal arithmetic to preserve individual satoshis.
-  def quantity
-    balance_sats.to_d / 100_000_000
-  end
-
   # The last complete explorer read can precede completion of its account sync.
   def last_synced_at
     self[:last_synced_at]
   end
 
-  # Expose the Crypto account to provider setup only after a link exists;
-  # a discovery preview must not appear as a connected account.
+  def quantity
+    balance_sats.to_d / 100_000_000
+  end
+
   def current_account
     account if account_provider.present?
   end
 
-  # Prepare quotes before locking, then link a complete preview and reconcile
-  # its BTC quantity without changing cash or importing preconnection transfers.
-  # Repeated calls keep the existing link and baseline.
   def connect!
+    Time.use_zone(Time.find_zone(family.timezone) || Time.zone) { connect_in_family_zone! }
+  end
+
+  def connect_in_family_zone!
+    return if account_provider.present?
+    raise ArgumentError, "Complete wallet discovery before connecting" unless status_preview? && !stale?
+
     processor = BitcoinWalletAccount::Processor.new(self)
     processor.prepare_prices
     with_lock do
@@ -44,90 +50,91 @@ class BitcoinWalletAccount < ApplicationRecord
       raise ArgumentError, "Complete wallet discovery before connecting" unless status_preview? && !stale?
 
       account.lock!
-      account.holdings.where(security: security, date: ..Date.current).order(date: :desc).first&.reconcile_trade_quantity!
+      raise ArgumentError, "Connect Bitcoin only to a manual Crypto account" unless valid?
       create_account_provider!(account: account)
-      account.account_providers.reset
-      account.create_cash_anchor!
-      account.reconcile_position_journals!
-      bitcoin_wallet_transactions.update_all(baseline: true)
-      update!(baseline_at: Time.current, baseline_sats: balance_sats,
-        baseline_cash_balance: account.cash_balance, status: :active)
-      record_reconciliation!
+      account.reset_provider_adapters
+      bitcoin_wallet_transactions.where(present: true).update_all(baseline: true)
+      update!(baseline_at: Time.current, status: :active)
       processor.process(prepare_prices: false)
     end
   end
 
-  # Remove tracking and its provider link while retaining the account's latest
-  # holdings and cash-neutral ledger entries for continued manual accounting.
   def disconnect!
-    with_lock do
-      # The latest quantities remain available as manual holdings, and entries
-      # retain their provenance. Nothing owned by the user is deleted.
-      account_provider&.destroy!
-      destroy! unless destroyed?
-      account.account_providers.reset
+    Time.use_zone(Time.find_zone(family.timezone) || Time.zone) do
+      with_lock do
+        account.lock!
+        # Replay while the provider link can still distinguish snapshots from manual holdings.
+        materialize_balances! if pending_materialization_start_date
+        destroy!
+        account.reset_provider_adapters
+      end
     end
   end
 
-  # Report a failed, missing or more-than-two-hours-old complete wallet read.
   def stale?
     status_failed? || read_outdated?
   end
 
-  # Freshness describes the explorer read independently of materialization errors.
   def read_outdated?
     last_synced_at.nil? || last_synced_at < 2.hours.ago
   end
 
-  # Reopen each HD branch's unused gap after its highest used address, preserving
-  # cached addresses and allowing subsequent receives and change to be found.
-  def restart_discovery!
-    bitcoin_wallet_sources.where(kind: "bip84").each do |source|
-      state = [ 0, 1 ].to_h do |branch|
-        highest = bitcoin_wallet_addresses.where(bitcoin_wallet_source: source, branch: branch, used: true).maximum(:address_index)
-        [ branch.to_s, { "index" => highest ? highest + 1 : 0, "gap" => 0 } ]
-      end
-      source.update!(discovery: state)
-    end
-  end
-
-  # Queue discovery of a new source set; an existing connection must reconcile
-  # the resulting quantity rather than report previously held funds as income.
-  def sources_changed!
-    update!(status: :discovering, needs_reconciliation: account_provider.present?)
-    restart_discovery!
-    sync_later
-  end
-
-  # Align the dated BTC trade journal with the authoritative quantity through a
-  # zero-cash transfer. Ignore future trades and leave earlier entries intact.
-  def record_reconciliation!
-    recorded = account.trades.where(security: security).joins(:entry).where("entries.date <= ?", Date.current).sum(:qty)
+  def record_reconciliation!(price:)
+    recorded = account.trades.quantity_as_of(security, Date.current)
     difference = quantity - recorded
     return if difference.zero?
 
-    price = BitcoinWalletAccount::Processor.new(self).price_on(Date.current)
-    return unless price
-
-    entry = Account::ProviderImportAdapter.new(account).import_trade(
+    Account::ProviderImportAdapter.new(account).import_trade(
       security: security, quantity: difference, price: price, amount: 0, currency: account.currency,
       date: Date.current, source: "bitcoin_wallet_reconciliation",
       external_id: "bitcoin_wallet_#{id}_reconciliation_#{SecureRandom.uuid}",
-      name: I18n.t("bitcoin_wallets.reconciliation", locale: account.family.locale),
-      activity_label: Trade::TRANSFER_LABEL
+      name: I18n.t("bitcoin_wallet.reconciliation", locale: account.family.locale),
+      activity_label: Trade::TRANSFER_LABEL, extra: { "balance_adjustment" => true }
     )
-    entry.entryable.update!(extra: entry.entryable.extra.to_h.merge("balance_adjustment" => true))
-    entry
   end
 
-  # Present unconfirmed net movements explain the pending share of the quantity.
+  # Keep the previous valuation until the first BTC price is available.
+  def initial_valuation_pending?
+    account_provider && !account_provider.holdings.exists?
+  end
+
+  # The caller holds the wallet lock during sync publication and consumption.
+  # Keep the window until balances commit so a lost job cannot lose ledger history.
+  def materialize_balances!(window_start_date: nil)
+    window = [ account.materialization_window(window_start_date), pending_materialization_start_date ].compact.min
+    Balance::Materializer.new(account, strategy: account.balance_calculation_strategy,
+      window_start_date: window).materialize_balances
+    update!(pending_materialization_start_date: nil) if pending_materialization_start_date
+  end
+
   def pending_quantity
     bitcoin_wallet_transactions.where(present: true, confirmed: false).sum(:amount_sats).to_d / 100_000_000
   end
 
-  # Remove pending net change from the latest complete quantity for presentation.
-  def confirmed_quantity
-    quantity - pending_quantity
+  # Reopen each HD branch after its highest used address, preserving cached
+  # addresses so later receives and change are found. Routine syncs probe a
+  # standard-size window. Once a day the branch is rescanned from its start,
+  # so a deposit to a skipped address below the highest used one is found.
+  def restart_discovery!(full: false)
+    bitcoin_wallet_sources.where(kind: "bip84").each do |source|
+      last_full = source.discovery["full_scan_at"]&.then { |value| Time.zone.parse(value) }
+      full_scan = full || last_full.nil? || last_full < FULL_RESCAN_INTERVAL.ago
+      skipped = full_scan ? 0 : [ source.gap_limit - ROUTINE_LOOKAHEAD, 0 ].max
+      state = [ 0, 1 ].to_h do |branch|
+        highest = bitcoin_wallet_addresses.where(bitcoin_wallet_source: source, branch: branch, used: true).maximum(:address_index)
+        start_index = full_scan || highest.nil? ? 0 : highest + 1
+        [ branch.to_s, { "start_index" => start_index, "index" => start_index, "gap" => skipped, "gap_limit" => source.gap_limit } ]
+      end
+      state["full_scan_at"] = full_scan ? Time.current.iso8601 : source.discovery["full_scan_at"]
+      source.update!(discovery: state)
+    end
+  end
+
+  # Queue discovery of a new source set from the start of each branch.
+  def sources_changed!
+    update!(status: :discovering, needs_reconciliation: account_provider.present?)
+    restart_discovery!(full: true)
+    sync_later
   end
 
   # Publish completion after all account materialization children have finished.
@@ -141,23 +148,26 @@ class BitcoinWalletAccount < ApplicationRecord
     account.broadcast_refresh
   end
 
+  private :connect_in_family_zone!
+
   private
-    # Running reads cannot absorb source edits; independent parents must each
-    # retain a child whose completion they can observe.
+    # Running reads cannot absorb source edits, and cancelling a parent stales
+    # its pending reads, so a request reuses only a pending read with the same
+    # parent (or none).
     def coalescible_syncs(parent_sync: nil)
-      scope = syncs.visible.pending
-      parent_sync ? scope.where(parent_id: [ nil, parent_sync.id ]) : scope
+      syncs.visible.pending.where(parent_id: parent_sync&.id)
     end
 
-    # Restrict the publisher to a same-family Crypto account and BTC security
-    # without another provider already owning that position.
+    # Restrict tracking to a manual same-family Crypto account and a BTC
+    # security: the wallet must be the account's only provider.
     def eligible_account
       return if account.nil? || onchain_wallet_item.nil?
       errors.add(:account, :invalid) unless account.family_id == onchain_wallet_item.family_id && account.accountable_type == "Crypto"
+      # Serialize new wallet links with AccountProvider's exclusive-writer check.
+      Account.where(id: account_id).lock.pick(:id) if new_record? || will_save_change_to_account_id?
+      other_links = account.account_providers.where.not(provider_type: self.class.name)
+      errors.add(:account, :linked) if other_links.exists? || account.plaid_account_id || account.simplefin_account_id
       return if security.nil?
-      errors.add(:security, :invalid) unless security.ticker.to_s.upcase.match?(/\A(?:CRYPTO:)?(?:BTC|XBT)(?:-?USD)?\z/)
-      competing = account.holdings.where(security: security).where.not(account_provider_id: nil)
-      competing = competing.where.not(account_provider_id: account_provider.id) if account_provider
-      errors.add(:security, "already has a provider") if competing.exists?
+      errors.add(:security, :invalid) unless security.ticker.to_s.upcase.match?(BTC_TICKER)
     end
 end

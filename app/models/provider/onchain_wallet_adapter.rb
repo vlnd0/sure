@@ -5,6 +5,13 @@ class Provider::OnchainWalletAdapter < Provider::Base
   include Provider::InstitutionMetadata
 
   Provider::Factory.register("OnchainWalletAccount", self)
+  declares_connection key: "onchain_wallet", name: "On-chain wallets", panel: true,
+                      metadata: { region: "Global", kinds: %w[Crypto], maturity: :alpha, logo_text: "OC", logo_color: "#d97706", domain: nil, logo_icon: "wallet" },
+                      lists: {
+                        settings_page: %i[active ordered],
+                        settings_panel: %i[active ordered],
+                        accounts_index: ->(items) { items.ordered.includes(:accounts, bitcoin_wallet_accounts: [ :account, :account_provider ], onchain_wallet_accounts: { account_provider: :account }) }
+                      }
 
   def self.supported_account_types
     %w[Crypto]
@@ -47,22 +54,6 @@ class Provider::OnchainWalletAdapter < Provider::Base
   # holding that disappears from a snapshot is set to zero rather than deleted.
   def can_delete_holdings?
     false
-  end
-
-  # Legacy standalone accounts retain their contract; mixed accounts publish units.
-  def position_only?
-    account.accounting_start_date.present?
-  end
-
-  # Legacy assets already identify their securities through imported holdings.
-  def managed_security_ids
-    link = provider_account.account_provider
-    link ? link.holdings.distinct.pluck(:security_id) : []
-  end
-
-  # Cash-anchor adoption establishes the shared accounting boundary.
-  def position_start_date
-    account.accounting_start_date
   end
 
   # There is no institution behind a self-custody wallet; the chain is the

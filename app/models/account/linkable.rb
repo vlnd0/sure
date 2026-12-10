@@ -38,16 +38,17 @@ module Account::Linkable
   def provider
     return nil unless linked?
 
-    account_providers.first&.adapter
+    @provider ||= account_providers.first&.adapter
   end
 
   # Returns all provider adapters for this account
   def providers
-    if accounting_start_date
-      AccountProvider.where(account_id: id).includes(:provider).map(&:adapter).compact
-    else
-      @providers ||= account_providers.map(&:adapter).compact
-    end
+    @providers ||= account_providers.filter_map(&:adapter)
+  end
+
+  def reset_provider_adapters
+    account_providers.reset
+    @provider = @providers = nil
   end
 
   # Returns the provider adapter for a specific provider type
@@ -64,7 +65,8 @@ module Account::Linkable
   # Convenience method to get the provider name
   def provider_name
     # Try new system first
-    return provider&.provider_name if provider.present?
+    adapter = provider
+    return adapter.provider_name if adapter
 
     # Fall back to legacy system
     return "plaid" if plaid_account.present?
@@ -73,9 +75,11 @@ module Account::Linkable
     nil
   end
 
-  # Check if account is linked to a specific provider
+  # Check if account is linked to a specific provider (or any of several).
+  # Uses the in-memory association when it has been preloaded so list views
+  # (e.g. /accounts) don't issue one EXISTS query per rendered account.
   def linked_to?(provider_type)
-    account_providers.exists?(provider_type: provider_type)
+    linked_to_any_provider_type?(provider_type)
   end
 
   # Whether this account's provider applies the category matcher to imported
@@ -87,7 +91,7 @@ module Account::Linkable
   def supports_category_matcher?
     return true if plaid_account.present?
 
-    account_providers.exists?(provider_type: CATEGORY_MATCHER_PROVIDER_TYPES)
+    linked_to_any_provider_type?(CATEGORY_MATCHER_PROVIDER_TYPES)
   end
 
   # Check if holdings can be deleted
@@ -109,34 +113,36 @@ module Account::Linkable
 
   # A position publisher owns selected securities rather than the account total.
   def position_tracking?
-    providers.any?(&:position_only?)
+    crypto? && account_providers.exists?(provider_type: "BitcoinWalletAccount")
   end
 
   # Cash and other securities remain editable when every link publishes positions.
   def manual_accounting?
-    return plaid_account_id.nil? && simplefin_account_id.nil? && providers.all?(&:position_only?) if accounting_start_date
-
-    unlinked? || (plaid_account_id.nil? && simplefin_account_id.nil? && providers.all?(&:position_only?))
+    unlinked? || (position_tracking? && plaid_account_id.nil? && simplefin_account_id.nil? && providers.all?(&:position_only?))
   end
 
   # Scope quantity ownership to a security and, for dated edits, its connection.
   def provider_managed_security?(security_id, date: nil)
-    providers.any? do |adapter|
-      adapter.position_only? && adapter.managed_security_ids.include?(security_id) &&
-        (date.nil? || adapter.position_start_date.nil? || date >= adapter.position_start_date)
-    end
+    return false unless crypto?
+
+    adapter = provider_for("BitcoinWalletAccount")
+    return false unless adapter&.managed_security_ids&.include?(security_id)
+
+    date.nil? || adapter.position_start_date.nil? || date >= adapter.position_start_date
   end
 
   # Cash anchors require forward accounting even after the publisher disconnects.
   def balance_calculation_strategy
-    manual_accounting? || position_tracking? || accounting_start_date ? :forward : :reverse
+    unlinked? || position_tracking? ? :forward : :reverse
   end
 
-  # Preserve existing dated snapshots before moving their publishers to a ledger.
-  def reconcile_position_journals!
-    ids = providers.select(&:position_only?).flat_map(&:managed_security_ids).uniq
-    holdings.where(security_id: ids, date: ..Date.current)
-      .select("DISTINCT ON (security_id) holdings.*").order(:security_id, date: :desc)
-      .each(&:reconcile_trade_quantity!)
-  end
+  private
+    def linked_to_any_provider_type?(provider_types)
+      if account_providers.loaded?
+        types = Array(provider_types).map(&:to_s)
+        account_providers.any? { |account_provider| types.include?(account_provider.provider_type) }
+      else
+        account_providers.exists?(provider_type: provider_types)
+      end
+    end
 end

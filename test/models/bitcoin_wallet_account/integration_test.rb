@@ -10,6 +10,8 @@ class BitcoinWalletAccount::IntegrationTest < ActiveSupport::TestCase
     @account.holdings.destroy_all
     @account.balances.destroy_all
     @account.update!(cash_balance: 100, balance: 1100)
+    @account.entries.create!(entryable: Valuation.new(kind: :opening_anchor), amount: 100,
+      currency: "USD", date: Date.current - 400, name: "Opening cash")
     @wallet = build_bitcoin_wallet(status: :preview, balance_sats: 20_000_000, last_synced_at: Time.current)
     manual_bitcoin_source(@wallet)
     @account.holdings.create!(security: @wallet.security, date: Date.current.prev_day, qty: "0.1",
@@ -55,6 +57,7 @@ class BitcoinWalletAccount::IntegrationTest < ActiveSupport::TestCase
   end
 
   test "an existing valuation on the connection day does not replace preserved cash" do
+    @account.holdings.update_all(date: Date.current)
     @account.entries.create!(date: Date.current, amount: 1100, currency: "USD", name: "Old total", entryable: Valuation.new)
     travel 1.second do
       @wallet.connect!
@@ -92,7 +95,7 @@ class BitcoinWalletAccount::IntegrationTest < ActiveSupport::TestCase
     @wallet.connect!
     entry.update!(amount: 20)
     materialize(window_start_date: entry.date)
-    assert_equal 90, @account.reload.cash_balance
+    assert_equal 80, @account.reload.cash_balance
   end
 
   test "backdated new cash movements are included once" do
@@ -100,6 +103,27 @@ class BitcoinWalletAccount::IntegrationTest < ActiveSupport::TestCase
     cash_entry(amount: 15, date: 3.days.ago.to_date)
     2.times { materialize(window_start_date: 3.days.ago.to_date) }
     assert_equal 85, @account.reload.cash_balance
+  end
+
+  test "a balance typed by hand is replaced by the wallet value, not kept as cash" do
+    @account.holdings.destroy_all
+    @account.update!(balance: 2000, cash_balance: 2000)
+    @wallet.connect!
+    assert_equal 0, @account.reload.cash_balance
+    assert_equal 2000, @account.balance
+  end
+
+  test "deleting a past cash movement rebuilds from its date" do
+    @wallet.connect!
+    entry = cash_entry(amount: 10, date: 3.days.ago.to_date)
+    materialize(window_start_date: entry.date)
+    assert_equal 90, @account.reload.cash_balance
+
+    entry.destroy!
+    Account.any_instance.expects(:sync_later).with(window_start_date: entry.date)
+    entry.sync_account_later
+    materialize(window_start_date: entry.date)
+    assert_equal 100, @account.reload.cash_balance
   end
 
   test "manual tracking after disconnect preserves cash and quantity" do
@@ -196,62 +220,64 @@ class BitcoinWalletAccount::IntegrationTest < ActiveSupport::TestCase
     assert_equal 2500, @account.reload.balance
   end
 
-  test "a full provider cash snapshot preserves the Bitcoin position" do
+  test "wallet holdings display the latest journal valuation between explorer reads" do
     @wallet.connect!
-    @account.apply_provider_balance!(balance: 300, cash_balance: 50)
-    cash_entry(amount: -25)
-    materialize
-    assert_equal 50, @account.reload.cash_balance
-    assert_equal 2050, @account.balance
-    cash_entry(amount: 10)
-    materialize
-    assert_equal 40, @account.reload.cash_balance
-  end
-
-  test "full provider totals are scoped and do not freeze Bitcoin market value" do
-    link = @account.account_providers.create!(provider: kraken_accounts(:one))
-    @account.holdings.create!(security: @other, date: Date.current, qty: 2, price: 100, amount: 200,
-      currency: "USD", account_provider: link)
-    @wallet.connect!
-    result = @account.set_current_balance(300, provider_balance: true)
-    assert result.success?, result.error
-    materialize
-    assert_equal 100, @account.reload.cash_balance
-    assert_equal 2300, @account.balance
-    @wallet.security.prices.find_by!(date: Date.current).update!(price: 12_000)
-    materialize
-    assert_equal 2700, @account.reload.balance
-  end
-
-  test "a complete provider snapshot omitting an asset does not resurrect it" do
-    link = @account.account_providers.create!(provider: kraken_accounts(:one))
-    @account.holdings.create!(security: @other, date: Date.current.prev_day, qty: 2, price: 100, amount: 200,
-      currency: "USD", account_provider: link)
-    remaining = Security.create!(ticker: "TEST:REMAINING", name: "Remaining asset", offline: true)
-    remaining.prices.create!(date: Date.current, price: 50, currency: "USD")
-    @account.holdings.create!(security: remaining, date: Date.current, qty: 1, price: 50, amount: 50,
-      currency: "USD", account_provider: link)
-    @wallet.connect!
-    refute @account.current_holdings.exists?(security: @other)
-    assert @account.current_holdings.exists?(security: remaining)
-  end
-
-  test "a managed position takes precedence over a newer complete provider row" do
-    @wallet.connect!
-    managed = @account.current_holdings.find_by!(security: @wallet.security)
-    link = @account.account_providers.create!(provider: kraken_accounts(:one))
+    published = @wallet.account_provider.holdings.sole
     travel 1.day do
-      @account.holdings.create!(security: @wallet.security, date: Date.current, qty: "0.9",
-        price: 10_000, amount: 9000, currency: "USD", account_provider: link)
-      other = @account.holdings.create!(security: @other, date: Date.current, qty: 1,
-        price: 100, amount: 100, currency: "USD", account_provider: link)
-      assert_equal managed.id, @account.current_holdings.find_by!(security: @wallet.security).id
-      assert_equal BigDecimal("0.2"), @account.current_holdings.find_by!(security: @wallet.security).qty
-      assert @account.current_holdings.exists?(id: other.id)
+      @wallet.security.prices.create!(date: Date.current, price: 12_000, currency: "USD")
+      materialize
+
+      # A fresh manual observation cannot take ownership of the linked security.
+      @account.holdings.create!(security: @wallet.security, date: Date.current, qty: 9, price: 1,
+        amount: 9, currency: "EUR")
+      holding = @account.current_holdings.find_by!(security: @wallet.security)
+      assert_equal Date.current, holding.date
+      assert_equal published.qty, holding.qty
+      assert_equal 12_000, holding.price
+      assert_equal 2400, holding.amount
     end
   end
 
+  test "manual Bitcoin fees change cash without allowing a change to wallet units" do
+    @wallet.connect!
+    fee = @account.entries.create!(date: Date.current, amount: 5, currency: "USD", name: "Wallet fee",
+      entryable: Trade.new(security: @wallet.security, qty: 0, price: 0, currency: "USD", investment_activity_label: "Fee"))
+    materialize
+    assert_equal 95, @account.reload.cash_balance
+    assert_equal BigDecimal("0.2"), @account.current_holdings.find_by!(security: @wallet.security).qty
+
+    assert fee.update(amount: 7)
+    refute fee.trade.update(qty: 1)
+    assert fee.reload.destroy
+    materialize
+    assert_equal 100, @account.reload.cash_balance
+
+    published = Account::ProviderImportAdapter.new(@account).import_trade(
+      security: @wallet.security, quantity: 0, price: 0, amount: 0, currency: "USD",
+      date: Date.current, source: "bitcoin_wallet", activity_label: "Fee"
+    )
+    refute published.update(amount: 1)
+    refute published.destroy
+  end
+
+  test "a wallet can only track a manual account" do
+    linked = accounts(:crypto).dup.tap { |account| account.update!(name: "Linked crypto") }
+    linked.account_providers.create!(provider: kraken_accounts(:one))
+    wallet = BitcoinWalletAccount.new(account: linked, security: @wallet.security, onchain_wallet_item: @wallet.onchain_wallet_item)
+    refute wallet.valid?
+    assert_includes wallet.errors.details[:account], { error: :linked }
+  end
+
+  test "no other provider can link to a wallet's account, even after it disconnects" do
+    assert_raises(ActiveRecord::RecordInvalid) { @account.account_providers.create!(provider: kraken_accounts(:one)) }
+    @wallet.connect!
+    @wallet.disconnect!
+    error = assert_raises(ActiveRecord::RecordInvalid) { @account.reload.account_providers.create!(provider: kraken_accounts(:one)) }
+    assert_includes error.record.errors.details[:account], { error: :bitcoin_wallet }
+  end
+
   test "notes on a superseded valuation do not restore its old total" do
+    @account.holdings.update_all(date: Date.current)
     old = @account.entries.create!(date: Date.current, amount: 1100, currency: "USD", name: "Old total", entryable: Valuation.new)
     @wallet.connect!
     old.update!(notes: "Keep this historical note")
@@ -305,12 +331,29 @@ class BitcoinWalletAccount::IntegrationTest < ActiveSupport::TestCase
 
   test "a missing quote retains the last account valuation and reports diagnostics" do
     @account.holdings.destroy_all
+    @account.entries.create!(entryable: Valuation.new, amount: 1100, currency: "USD",
+      date: Date.current, name: "Typed total")
     @wallet.security.prices.delete_all
     @wallet.security.stubs(:price_data_provider).returns(nil)
     @wallet.connect!
     assert_equal 1100, @account.reload.balance
     assert_equal "MissingPrice", @wallet.reload.last_error
     assert_empty @account.holdings
+
+    assert_empty @account.valuations.cash_anchor
+    Account::Syncer.new(@account.reload).perform_sync(@account.syncs.create!)
+    assert_equal 1100, @account.reload.balance
+
+    travel 1.day do
+      cash_entry(amount: 25)
+      Account::Syncer.new(@account.reload).perform_sync(@account.syncs.create!)
+      assert_equal 1075, @account.reload.balance
+      assert_empty @wallet.account_provider.holdings
+    end
+
+    @wallet.disconnect!
+    Account::Syncer.new(@account.reload).perform_sync(@account.syncs.create!)
+    assert_equal 1100, @account.reload.balance
   end
 
   test "both individual and aggregate charts retain manual history" do
@@ -348,6 +391,24 @@ class BitcoinWalletAccount::IntegrationTest < ActiveSupport::TestCase
     assert_equal earlier, @account.balances.where(date: ...edit_date).order(:date).pluck(:id, :updated_at)
     assert_equal 95, @account.reload.cash_balance
     assert_equal 2095, @account.balance
+  end
+
+  test "a missing FX rate after connecting keeps the last valuation instead of failing the sync" do
+    @account.entries.destroy_all
+    @account.holdings.destroy_all
+    @account.update!(currency: "EUR", balance: 100, cash_balance: 100)
+    ExchangeRate.create!(from_currency: "USD", to_currency: "EUR", date: Date.current, rate: 0.9)
+    @wallet.connect!
+
+    valued = @account.reload.balance
+    ExchangeRate.where(from_currency: "USD", to_currency: "EUR").delete_all
+    ExchangeRate.stubs(:find_or_fetch_rate).returns(nil)
+
+    assert_nothing_raised do
+      Account::Syncer.new(@account.reload).perform_sync(@account.syncs.create!)
+    end
+    assert_operator valued, :>, 100
+    assert_equal valued, @account.reload.balance
   end
 
   private

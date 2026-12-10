@@ -4,7 +4,6 @@
 # Use this to limit dissemination of sensitive information.
 # See the ActiveSupport::ParameterFilter documentation for supported notations and behaviors.
 Rails.application.config.filter_parameters += [
-  :extended_public_key, :xpub, :zpub,
   :endpoint, :p256dh, /\Aauth\z/i,
   :passw, :email, :secret, :token, :_key, :crypt, :salt, :certificate, :otp, :ssn, :openai_access_token,
   :client_id, :application_id, :consumer_key, :snaptrade_user_id, :snaptrade_user_secret,
@@ -19,7 +18,7 @@ Rails.application.config.filter_parameters += [
   # A device code redeems into tokens on its own, so it is a bearer credential in
   # transit; verification_uri_complete embeds the user code, hence all three.
   :device_code, :user_code, :verification_uri_complete,
-  :bank_username, :bank_password, :security_answers, :captcha_input,
+  :bank_username, :bank_password, :security_answers, :captcha_input, "source.receive_address",
   # FinanceKit publisher bodies. Anchored: an unanchored :credential also hides
   # credential_id and has_*_credentials, and :events any key containing "events".
   /\A(publisher_)?credential\z/i, /\Aevents\z/i, /\Aconsent\z/i, /\Abooked_balance\z/i

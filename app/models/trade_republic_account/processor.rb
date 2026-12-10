@@ -25,7 +25,6 @@ class TradeRepublicAccount::Processor
       account.set_current_balance(
         total_balance,
         date: date,
-        provider_balance: true,
         schedule_sync: false,
         reuse_explained_anchor: activities[:failed].zero?
       )
@@ -40,7 +39,6 @@ class TradeRepublicAccount::Processor
       @account ||= trade_republic_account.current_account
     end
 
-    # Record the provider's total as an imported anchor for shared accounting.
     def update_account_balance!
       total_balance = trade_republic_account.account_balance || 0
       cash_balance = trade_republic_account.cash_balance || 0

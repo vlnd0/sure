@@ -1014,14 +1014,6 @@ class AccountTest < ActiveSupport::TestCase
 
     holding.update!(account_provider: nil)
     assert_empty account.current_holdings
-
-    account.entries.create!(name: "Cash anchor", date: Date.yesterday, amount: 0, currency: "USD",
-      entryable: Valuation.new(kind: "cash_anchor"))
-    holding.update!(account_provider: active_link)
-    assert_equal [ holding.id ], account.current_holdings.pluck(:id)
-
-    holding.update!(account_provider: nil)
-    assert_empty account.current_holdings
   end
 
   test "on account destroyed cascade transfer destroyed" do

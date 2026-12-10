@@ -1,5 +1,4 @@
 class Account < ApplicationRecord
-  has_one :bitcoin_wallet_account, dependent: :destroy
   include AASM, Syncable, Monetizable, Chartable, Linkable, Enrichable, Anchorable, Reconcileable, TaxTreatable, Logoable
 
   before_validation :assign_default_owner, if: -> { owner_id.blank? }
@@ -30,6 +29,7 @@ class Account < ApplicationRecord
   has_many :holding_lots
   has_many :holding_lot_disposals
   has_many :balances, dependent: :destroy
+  has_one :bitcoin_wallet_account, dependent: :destroy
   has_many :recurring_transactions, dependent: :destroy
   has_many :goal_accounts, dependent: :destroy
   has_many :goals, through: :goal_accounts
@@ -76,6 +76,8 @@ class Account < ApplicationRecord
   def reload(*)
     @scheduled_entry_flows = nil
     @current_holdings_total = nil
+    @supported_history = nil
+    @provider = @providers = nil
     super
   end
 
@@ -849,15 +851,18 @@ class Account < ApplicationRecord
     @current_holdings_total ||= current_holdings.sum { |h| h.amount_in_account_currency(unconvertible: 0) }
   end
 
-  # Select current composition using each provider's scope of position ownership.
   def current_holdings
-    if position_tracking? || accounting_start_date
-      return Holding::CurrentPositions.new(self).scope
+    return Holding::CurrentPositions.new(self).scope if position_tracking?
+
+    # A cash-anchored account carries untraded holdings in their own currency,
+    # so take each security's latest row up to today in any currency.
+    if accounting_start_date
+      return Holding::CurrentForInvestmentAccounts.new([ id ]).relation.order(amount: :desc)
     end
 
     if holdings.where.not(account_provider_id: nil).exists?
       closed_provider_ids = account_providers.where(provider_type: "SimplefinAccount").includes(:provider).filter_map do |link|
-        link.id if link.provider&.raw_holdings_payload == []
+        link.id if link.provider.raw_holdings_payload == []
       end
 
       eligible_holdings = holdings.where.not(account_provider_id: [ nil, *closed_provider_ids ])
@@ -866,12 +871,11 @@ class Account < ApplicationRecord
         .where.not(qty: 0)
         .order(amount: :desc)
     else
-      holdings
-        .where(currency: currency)
+      visible_holdings = holdings.where(superseded: false, currency: currency)
+      visible_holdings
         .where.not(qty: 0)
         .where(
-          id: holdings.select("DISTINCT ON (security_id) id")
-                      .where(currency: currency)
+          id: visible_holdings.through_today.select("DISTINCT ON (security_id) id")
                       .order(:security_id, date: :desc)
         )
         .order(amount: :desc)
@@ -883,7 +887,7 @@ class Account < ApplicationRecord
   def coalescible_syncs(parent_sync: nil)
     return super unless accounting_start_date
 
-    scope = syncs.visible.pending
+    scope = super.pending
     parent_sync ? scope.where(parent_id: [ nil, parent_sync.id ]) : scope
   end
   private :coalescible_syncs
@@ -997,6 +1001,12 @@ class Account < ApplicationRecord
   # they keep showing them.
   def hides_balance_updates_by_default?
     linked? && balance_type != :non_cash
+  end
+
+  # The activity Filter menu offers to show synced balance updates on an
+  # account that hides them by default, once it has any.
+  def offers_balance_updates_filter?
+    hides_balance_updates_by_default? && entries.balance_updates.exists?
   end
 
   def owned_by?(user)

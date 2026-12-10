@@ -40,7 +40,6 @@ class RedbarkAccount::Processor
       account.set_current_balance(
         anchor_balance,
         date: date,
-        provider_balance: true,
         reuse_explained_anchor: transactions_ok
       )
     end
@@ -61,7 +60,6 @@ class RedbarkAccount::Processor
 
   private
 
-    # Preserve missing snapshots and route known totals through provider reconciliation.
     def update_account_balance(account)
       balance = redbark_account.current_balance
 

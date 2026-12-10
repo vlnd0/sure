@@ -939,6 +939,47 @@ class Family::DataImporterTest < ActiveSupport::TestCase
     assert_equal(-89.99, recurring_transaction.expected_amount_avg.to_f)
   end
 
+  test "restoring an active bill does not reconstruct its history" do
+    ndjson = build_ndjson([
+      { type: "Account", data: { id: "acct-1", name: "Main Checking", balance: "5000", currency: "USD", accountable_type: "Depository" } },
+      {
+        type: "RecurringTransaction",
+        data: {
+          id: "recurring-1", account_id: "acct-1", name: "CITY WATER", amount: "80", currency: "USD",
+          expected_day_of_month: 9, last_occurrence_date: Date.current.to_s,
+          next_expected_date: (Date.current + 1.month).to_s, status: "active", manual: true
+        }
+      }
+    ])
+    RecurringTransaction::HistoryBackfiller.any_instance.expects(:run!).never
+    BackfillRecurringHistoryJob.expects(:perform_later).never
+
+    Family::DataImporter.new(@family, ndjson).import!
+
+    restored = @family.recurring_transactions.find_by!(name: "CITY WATER")
+    assert_equal "active", restored.status
+    assert_nil restored.declared_on, "an export without a declaration date restores without one"
+  end
+
+  test "restoring a bill keeps the declaration date its export carries" do
+    ndjson = build_ndjson([
+      { type: "Account", data: { id: "acct-1", name: "Main Checking", balance: "5000", currency: "USD", accountable_type: "Depository" } },
+      {
+        type: "RecurringTransaction",
+        data: {
+          id: "recurring-1", account_id: "acct-1", name: "CITY WATER", amount: "80", currency: "USD",
+          expected_day_of_month: 9, last_occurrence_date: Date.current.to_s,
+          next_expected_date: (Date.current + 1.month).to_s, status: "active", manual: true,
+          declared_on: "2026-08-01"
+        }
+      }
+    ])
+
+    Family::DataImporter.new(@family, ndjson).import!
+
+    assert_equal Date.new(2026, 8, 1), @family.recurring_transactions.find_by!(name: "CITY WATER").declared_on
+  end
+
   test "round trips recurring transaction export semantics" do
     source_family = Family.create!(name: "Recurring Source", currency: "USD")
     source_account = source_family.accounts.create!(
@@ -1000,6 +1041,8 @@ class Family::DataImporterTest < ActiveSupport::TestCase
     assert_equal Date.parse("2024-01-14"), restored_provider.last_occurrence_date
     assert_equal Date.parse("2024-02-14"), restored_provider.next_expected_date
     assert_equal "active", restored_provider.status
+    assert_equal source_family.recurring_transactions.find_by!(merchant: source_merchant).declared_on, restored_provider.declared_on
+    assert_not_nil restored_provider.declared_on
     assert_equal 6, restored_provider.occurrence_count
     assert_equal true, restored_provider.manual
     assert_equal(-95.0, restored_provider.expected_amount_min.to_f)
@@ -1674,6 +1717,56 @@ class Family::DataImporterTest < ActiveSupport::TestCase
     assert_equal %w[CAD USD], account.holdings.order(:currency).pluck(:currency)
   end
 
+  test "restoring cash-anchored accounts preserves the ledger baseline and holding provenance" do
+    account = @family.accounts.create!(name: "Anchored", accountable: Investment.new, currency: "USD", balance: 1000)
+    security = securities(:msft)
+    account.entries.create!(date: 2.days.ago.to_date, amount: 1000, currency: "USD", name: "Opening",
+      entryable: Valuation.new(kind: :opening_anchor))
+    %w[CAD EUR].each do |currency|
+      ExchangeRate.find_or_initialize_by(date: Date.yesterday, from_currency: currency, to_currency: "USD").update!(rate: "1.1")
+    end
+    account.entries.create!(date: Date.yesterday, amount: 160, currency: "CAD", name: "Buy MSFT",
+      entryable: Trade.new(security: security, qty: 2, price: 80, currency: "EUR", exchange_rate: "1.25",
+        investment_activity_label: "Buy"))
+    account.entries.create!(date: Date.current, amount: 1100, currency: "USD", name: "Old total", entryable: Valuation.new)
+    Balance::Materializer.new(account, strategy: :forward).materialize_balances
+    anchor = account.create_cash_anchor!
+    original_cash = anchor.amount
+    account.holdings.create!(security: security, date: Date.current, currency: "EUR", price: 50, qty: 2, amount: 100,
+      materialized: true, superseded: true, cost_basis: 35, cost_basis_inherited: true)
+
+    restored_family = Family.create!(name: "Restored", currency: "USD", locale: "en")
+    Family::DataImporter.new(restored_family, full_export_ndjson(@family)).import!
+    restored = restored_family.accounts.find_by!(name: account.name)
+    assert_equal 200, restored.valuations.cash_anchor.sole.cash_entry_total
+    assert_predicate restored.entries.valuations.find_by!(name: "Old total").entryable, :superseded_at?
+    assert restored.holdings.all?(&:materialized?)
+    retained = restored.holdings.find_by!(currency: "EUR")
+    assert_predicate retained, :superseded?
+    assert_predicate retained, :cost_basis_inherited?
+    Balance::Materializer.new(restored, strategy: :forward).materialize_balances
+    assert_equal original_cash, restored.reload.cash_balance
+    restored_trade_entry = restored.entries.trades.sole
+    assert_equal "CAD", restored_trade_entry.currency
+    assert_equal "EUR", restored_trade_entry.trade.currency
+    assert_equal 1.25, restored_trade_entry.trade.numeric_exchange_rate
+    restored_trade_entry.destroy!
+    assert_empty restored.current_holdings
+  end
+
+  test "a calculated holding in a backup does not replace an observation in a target account" do
+    account = @family.accounts.create!(name: "Target", accountable: Investment.new, currency: "USD", balance: 0)
+    security = Security.create!(ticker: "OBS", name: "Observed holding", exchange_operating_mic: "XNAS")
+    source = account.holdings.create!(security: security, date: Date.current, currency: "USD", qty: 3, price: 10, amount: 30)
+    record = { type: "Holding", data: {
+      account_id: "source", ticker: security.ticker, exchange_operating_mic: "XNAS", date: Date.current,
+      currency: "USD", qty: 6, price: 10, amount: 60, materialized: true
+    } }
+    Family::DataImporter.new(@family, record.to_json, account_targets: { "source" => account }).import!
+    assert_equal 3, source.reload.qty
+    refute_predicate source, :materialized?
+  end
+
   test "round trips holding snapshots through full export" do
     source_family = Family.create!(
       name: "Source Family",
@@ -1703,6 +1796,10 @@ class Family::DataImporterTest < ActiveSupport::TestCase
       cost_basis: 200,
       cost_basis_source: "manual",
       cost_basis_locked: true,
+      cost_basis_carried: true,
+      cost_basis_locked_qty: 80,
+      cost_basis_locked_unit_cost: 190,
+      cost_basis_locked_at: Time.zone.parse("2024-01-16 09:30:00.123456"),
       security_locked: true
     )
 
@@ -1725,6 +1822,10 @@ class Family::DataImporterTest < ActiveSupport::TestCase
     assert_equal 200.0, imported_holding.cost_basis.to_f
     assert_equal "manual", imported_holding.cost_basis_source
     assert imported_holding.cost_basis_locked
+    assert imported_holding.cost_basis_carried, "a carried lock came back as the user's own"
+    assert_equal 80, imported_holding.cost_basis_locked_qty, "the lock came back covering every unit held"
+    assert_equal 190, imported_holding.cost_basis_locked_unit_cost, "the lock came back seeded from the shown figure"
+    assert_equal Time.zone.parse("2024-01-16 09:30:00.123456"), imported_holding.cost_basis_locked_at, "the lock came back knowing when it was set"
     assert imported_holding.security_locked
   end
 
@@ -2111,6 +2212,40 @@ class Family::DataImporterTest < ActiveSupport::TestCase
     assert_equal "ARCX", security.exchange_operating_mic
     assert_equal "US", security.country_code
     assert_equal "https://investor.vanguard.com", security.website_url
+  end
+
+  # A country with no recorded source (an older export) is trusted, as it is
+  # in the database; one the file says a provider gave replaces a hint.
+  test "an imported country keeps the source the file records" do
+    %w[HINTC HINTD].each do |ticker|
+      Security.create!(ticker: ticker, exchange_operating_mic: "ARCX", country_code: "GB", country_source: "user_hint")
+    end
+    holdings = [ [ "HINTA", "GB", nil ], [ "HINTB", "GB", "provider" ], [ "HINTC", "US", "provider" ], [ "HINTD", "US", nil ] ].map do |ticker, country, source|
+      {
+        type: "Holding",
+        data: {
+          id: "holding-#{ticker}", account_id: "inv-acct-1", security_id: "security-#{ticker}", ticker: ticker,
+          exchange_operating_mic: "ARCX", country_code: country, country_source: source,
+          date: "2024-01-15", qty: "1", price: "1", amount: "1", currency: "USD"
+        }.compact
+      }
+    end
+    ndjson = build_ndjson([
+      { type: "Account", data: { id: "inv-acct-1", name: "Investment Account", balance: "10", currency: "USD", accountable_type: "Investment" } },
+      *holdings
+    ])
+
+    Family::DataImporter.new(@family, ndjson).import!
+
+    stored = %w[HINTA HINTB HINTC HINTD].index_with do |ticker|
+      Security.find_by!(ticker: ticker).slice(:country_code, :country_source, :region).values
+    end
+    assert_equal({
+      "HINTA" => [ "GB", nil, "europe" ],
+      "HINTB" => [ "GB", "provider", "europe" ],
+      "HINTC" => [ "US", "provider", "north_america" ],
+      "HINTD" => [ "GB", "user_hint", nil ]
+    }, stored)
   end
 
   test "imports valuations" do

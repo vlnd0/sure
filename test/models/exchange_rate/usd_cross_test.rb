@@ -10,7 +10,7 @@ class ExchangeRate::UsdCrossTest < ActiveSupport::TestCase
     Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
   end
 
-  test "multiplies the USD legs in date order, carrying the latest USD quote over a gap" do
+  test "multiplies only USD legs observed on the same date, in date order" do
     day3 = @day2 + 1
     @provider.expects(:fetch_exchange_rates).with(from: "KZT", to: "USD", start_date: @day1, end_date: day3)
              .returns(provider_success_response([ rate(day3, "KZT", "USD", 0.003), rate(@day2, "KZT", "USD", 0.0022), rate(@day1, "KZT", "USD", 0.002) ]))
@@ -20,8 +20,8 @@ class ExchangeRate::UsdCrossTest < ActiveSupport::TestCase
     rates = ExchangeRate::UsdCross.new(@provider)
       .rates(from: "KZT", to: "RUB", start_date: @day1, end_date: day3, error: StandardError.new("no KZT/RUB"))
 
-    assert_equal [ @day1, @day2, day3 ], rates.map(&:date)
-    assert_equal [ 0.16, 0.176, 0.27 ], rates.map { |r| r.rate.to_f }
+    assert_equal [ @day1, day3 ], rates.map(&:date)
+    assert_equal [ 0.16, 0.27 ], rates.map { |r| r.rate.to_f }
     assert_equal [ "KZT", "RUB" ], [ rates.first.from, rates.first.to ]
 
     entry = DebugLogEntry.where(category: "exchange_rates", level: "info").recent.first
@@ -171,7 +171,7 @@ class ExchangeRate::UsdCrossTest < ActiveSupport::TestCase
     2.times { assert_empty ExchangeRate::UsdCross.new(@provider).rates(from: "KZT", to: "RUB", start_date: @day1, end_date: @day2) }
   end
 
-  test "remembers a miss when all USD-to-target quotes are later than the source-to-USD quotes" do
+  test "remembers a miss when both USD legs have quotes but no shared dates" do
     @provider.expects(:fetch_exchange_rates).with(from: "KZT", to: "USD", start_date: @day1, end_date: @day2).once
              .returns(provider_success_response([ rate(@day1, "KZT", "USD", 0.002) ]))
     @provider.expects(:fetch_exchange_rates).with(from: "USD", to: "RUB", start_date: @day1, end_date: @day2).once

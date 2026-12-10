@@ -33,7 +33,8 @@ class Provider::BitcoinWalletAdapter < Provider::Base
 
   # Manual history before connection remains outside the publisher's ownership.
   def position_start_date
-    provider_account.baseline_at&.to_date
+    @position_start_date ||= provider_account.account_provider&.created_at
+      &.in_time_zone(Time.find_zone(provider_account.family.timezone) || Time.zone)&.to_date
   end
 
   # Identify the tracked network in shared institution metadata.

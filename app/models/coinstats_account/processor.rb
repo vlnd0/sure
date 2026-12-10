@@ -45,8 +45,7 @@ class CoinstatsAccount::Processor
 
     # Anchor the reported balance AFTER importing, so the previous reading can be judged
     # against a complete ledger. See Account::CurrentBalanceManager.
-    account = coinstats_account.current_account
-    account.set_current_balance(anchor_balance, date: date) if anchor_balance && !account.accounting_start_date
+    coinstats_account.current_account.set_current_balance(anchor_balance, date: date) if anchor_balance
   end
 
   private
@@ -62,7 +61,7 @@ class CoinstatsAccount::Processor
       currency = parse_currency(coinstats_account.currency) || account.currency || "USD"
       cash_balance = coinstats_account.inferred_cash_balance
 
-      account.apply_provider_balance!(
+      account.update!(
         balance: balance,
         cash_balance: cash_balance,
         currency: currency

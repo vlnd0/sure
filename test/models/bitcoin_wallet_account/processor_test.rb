@@ -9,6 +9,8 @@ class BitcoinWalletAccount::ProcessorTest < ActiveSupport::TestCase
     @account.entries.destroy_all
     @account.holdings.destroy_all
     @account.update!(cash_balance: 12, balance: 1012)
+    @account.entries.create!(entryable: Valuation.new(kind: :opening_anchor), amount: 12,
+      currency: "USD", date: Date.current.prev_day, name: "Opening cash")
     @wallet = build_bitcoin_wallet(status: :preview, balance_sats: 20_000_000, last_synced_at: Time.current)
     @account.holdings.create!(security: @wallet.security, date: Date.current, qty: "0.1", price: 10_000,
       amount: 1000, currency: "USD", cost_basis: 2000, cost_basis_source: "manual")
@@ -83,13 +85,40 @@ class BitcoinWalletAccount::ProcessorTest < ActiveSupport::TestCase
     refute @account.can_delete_holding?(@account.holdings.find_by!(security: @wallet.security, date: Date.current))
   end
 
-  test "future manual trades do not alter today's authoritative quantity" do
-    @account.entries.create!(date: Date.current.next_day, amount: 0, currency: "USD", name: "Future transfer",
+  test "scheduled manual trades leave published units unchanged between explorer reads" do
+    scheduled = @account.entries.create!(date: Date.current.next_day, amount: 0, currency: "USD", name: "Future transfer",
       entryable: Trade.new(security: @wallet.security, qty: "0.1", price: 10_000, currency: "USD", investment_activity_label: Trade::TRANSFER_LABEL))
     @wallet.connect!
     assert_equal BigDecimal("0.2"), @account.current_holdings.find_by!(security: @wallet.security).qty
-    present_quantity = @account.trades.where(security: @wallet.security).joins(:entry).where("entries.date <= ?", Date.current).sum(:qty)
-    assert_equal BigDecimal("0.2"), present_quantity
+
+    travel 1.day do
+      @wallet.security.prices.create!(date: Date.current, currency: "USD", price: 12_000)
+      BitcoinWalletAccount::Syncer.any_instance.expects(:perform_sync).never
+      Account::Syncer.new(@account.reload).perform_sync(@account.syncs.create!)
+
+      holding = @account.current_holdings.find_by!(security: @wallet.security)
+      assert_equal Date.current, holding.date
+      assert_equal BigDecimal("0.2"), holding.qty
+      assert_equal 2400, holding.amount
+      assert_equal BigDecimal("0.1"), scheduled.reload.entryable.qty
+    end
+  end
+
+  test "connecting reconciles the manual holding using units on its date" do
+    before_split = Date.current.prev_day
+    @wallet.security.splits.create!(ex_date: Date.current, numerator: 2, denominator: 1, source: "manual")
+    @wallet.security.splits.create!(ex_date: Date.current.next_day, numerator: 2, denominator: 1, source: "manual")
+    [ [ before_split, "0.05" ], [ Date.current, "0.1" ] ].each do |date, quantity|
+      @account.entries.create!(date: date, amount: 0, currency: "USD", name: "Manual transfer",
+        entryable: Trade.new(security: @wallet.security, qty: quantity, price: 10_000, currency: "USD",
+          investment_activity_label: Trade::TRANSFER_LABEL))
+    end
+    @account.holdings.find_by!(security: @wallet.security).update!(qty: "0.2", amount: 2000)
+
+    @wallet.connect!
+
+    refute @account.entries.exists?(source: %w[manual_position_reconciliation bitcoin_wallet_reconciliation])
+    assert_equal BigDecimal("0.2"), @account.current_holdings.find_by!(security: @wallet.security).qty
   end
 
   test "idle historical processing does not add read queries per day" do

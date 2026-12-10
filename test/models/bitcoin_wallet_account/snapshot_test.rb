@@ -40,7 +40,7 @@ class BitcoinWalletAccount::SnapshotTest < ActiveSupport::TestCase
     @provider.fund(RECEIVE, 100_000)
     tx = bitcoin_transaction(inputs: [ [ RECEIVE, 100_000 ] ],
       outputs: [ [ "recipient", 40_000 ], [ CHANGE, 59_000 ] ], confirmed: false)
-    @provider.transactions[RECEIVE] = [ tx ]
+    @provider.transactions = { RECEIVE => [ tx ], CHANGE => [ tx ] }
 
     snapshot = BitcoinWalletAccount::Snapshot.new(@wallet, provider: @provider).fetch
 
@@ -69,6 +69,32 @@ class BitcoinWalletAccount::SnapshotTest < ActiveSupport::TestCase
     assert_equal [ RECEIVE, CHANGE, SECOND ], @provider.reads
   end
 
+  test "an extension rereads both sides of a confirmed transfer and keeps unrelated observations" do
+    @wallet.bitcoin_wallet_addresses.create!(address: SECOND)
+    @provider.fund(RECEIVE, 100_000)
+    @provider.fund(SECOND, 1)
+    transfer = bitcoin_transaction(inputs: [ [ RECEIVE, 100_000 ] ], outputs: [ [ CHANGE, 99_000 ] ])
+    @provider.blocks = { "old" => { "height" => 100 }, "new" => { "height" => 101, "previousblockhash" => "old", "tx_count" => 1 } }
+    @provider.block_transactions["new"] = [ transfer ]
+    @provider.stubs(:tip_hash).returns("old", "new", "new")
+    @provider.define_singleton_method(:get_address) do |address|
+      super(address).tap do
+        next unless address == BitcoinWalletTestHelper::RECEIVE && reads.count(address) == 1
+
+        fund(BitcoinWalletTestHelper::RECEIVE, 0)
+        fund(BitcoinWalletTestHelper::CHANGE, 99_000)
+      end
+    end
+
+    snapshot = BitcoinWalletAccount::Snapshot.new(@wallet, provider: @provider).fetch
+
+    assert_equal 99_001, snapshot.balance_sats
+    assert_equal 101, snapshot.block_height
+    assert_equal 2, @provider.reads.count(RECEIVE)
+    assert_equal 2, @provider.reads.count(CHANGE)
+    assert_equal 1, @provider.reads.count(SECOND)
+  end
+
   test "a changed chain tip prevents publication" do
     @provider.stubs(:tip_hash).returns("old", "new")
     assert_raises(BitcoinWalletAccount::Snapshot::ChangedTip) do
@@ -77,13 +103,19 @@ class BitcoinWalletAccount::SnapshotTest < ActiveSupport::TestCase
   end
 
   test "incompatible RBF observations cannot be summed into a balance" do
-    first = bitcoin_transaction(id: "c" * 64, inputs: [ [ RECEIVE, 100_000 ] ], outputs: [ [ CHANGE, 99_000 ] ], confirmed: false)
-    second = bitcoin_transaction(id: "d" * 64, inputs: [ [ RECEIVE, 100_000 ] ], outputs: [ [ CHANGE, 98_000 ] ], confirmed: false)
+    first = bitcoin_transaction(id: "c" * 64, inputs: [ [ "external", 100_000 ] ], outputs: [ [ RECEIVE, 99_000 ] ], confirmed: false)
+    second = bitcoin_transaction(id: "d" * 64, inputs: [ [ "external", 100_000 ] ], outputs: [ [ CHANGE, 98_000 ] ], confirmed: false)
     [ first, second ].each { |tx| tx["vin"].first.merge!("txid" => "f" * 64, "vout" => 0) }
     @provider.transactions = { RECEIVE => [ first ], CHANGE => [ second ] }
-    assert_raises(BitcoinWalletAccount::Snapshot::IncompleteMempool) do
+    error = assert_raises(BitcoinWalletAccount::Snapshot::IncompleteMempool) do
       BitcoinWalletAccount::Snapshot.new(@wallet, provider: @provider).fetch
     end
+    assert_match(/Conflicting pending spends/, error.message)
+  end
+
+  test "a coinbase input adds nothing to the spent amount" do
+    tx = { "vin" => [ { "is_coinbase" => true } ], "vout" => [ { "scriptpubkey_address" => RECEIVE, "value" => 5_000 } ] }
+    assert_equal 5_000, BitcoinWalletAccount::Snapshot.net_sats(tx, Set[RECEIVE])
   end
 
   test "unused HD lookahead is not reread inside the stable-tip window" do

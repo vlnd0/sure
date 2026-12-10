@@ -705,6 +705,7 @@ class Family::DataImporter
           trial_ends_on: parse_import_date(data["trial_ends_on"]),
           cancelled_on: parse_import_date(data["cancelled_on"]),
           anchor_date: parse_import_date(data["anchor_date"]),
+          declared_on: parse_import_date(data["declared_on"]),
           end_mode: imported_enum_value(data["end_mode"], RecurringTransaction.end_modes, "never"),
           end_on: parse_import_date(data["end_on"]),
           end_after_count: data["end_after_count"],
@@ -725,6 +726,7 @@ class Family::DataImporter
           }.compact
         )
 
+        recurring_transaction.restoring_from_export = true
         recurring_transaction.save!
         map_source!(:recurring_transactions, old_id, recurring_transaction)
         # A replacement points at another series that may not exist yet, so it
@@ -1252,6 +1254,7 @@ class Family::DataImporter
           price: data["price"].to_d,
           currency: data["currency"] || account.currency
         )
+        trade.exchange_rate = data["exchange_rate"] if data.key?("exchange_rate")
 
         entry ||= Entry.new(entryable: trade)
         entry.assign_attributes(
@@ -1259,7 +1262,7 @@ class Family::DataImporter
           date: Date.parse(data["date"].to_s),
           amount: data["amount"].to_d,
           name: "#{data["qty"].to_d >= 0 ? 'Buy' : 'Sell'} #{ticker}",
-          currency: data["currency"] || account.currency
+          currency: data["amount_currency"].presence || data["currency"] || account.currency
         )
         if @import_session
           entry.external_id = session_entry_external_id("Trade", old_id)
@@ -1370,12 +1373,14 @@ class Family::DataImporter
           exchange_mic: data["exchange_mic"],
           exchange_acronym: data["exchange_acronym"],
           country_code: data["country_code"],
+          country_source: data["country_source"],
           kind: data["kind"],
           website_url: data["website_url"]
         )
 
         holding_date = Date.parse(data["date"].to_s)
         holding_currency = data["currency"] || account.currency
+        materialized = truthy?(data["materialized"]) || false
         holding_attributes = {
           qty: data["qty"].to_d,
           price: data["price"].to_d,
@@ -1383,7 +1388,14 @@ class Family::DataImporter
           currency: holding_currency,
           cost_basis: data["cost_basis"]&.to_d,
           cost_basis_source: importable_cost_basis_source(data["cost_basis_source"]),
+          materialized: materialized,
+          superseded: materialized && (truthy?(data["superseded"]) || false),
+          cost_basis_inherited: materialized && (truthy?(data["cost_basis_inherited"]) || false),
           cost_basis_locked: truthy?(data["cost_basis_locked"]) || false,
+          cost_basis_carried: truthy?(data["cost_basis_carried"]) || false,
+          cost_basis_locked_qty: data["cost_basis_locked_qty"]&.to_d,
+          cost_basis_locked_unit_cost: data["cost_basis_locked_unit_cost"]&.to_d,
+          cost_basis_locked_at: (Time.zone.parse(data["cost_basis_locked_at"].to_s) if data["cost_basis_locked_at"].present?),
           security_locked: truthy?(data["security_locked"]) || false
         }
 
@@ -1410,6 +1422,7 @@ class Family::DataImporter
         created = valuation.blank?
         valuation ||= Valuation.new
         valuation.kind = valuation_kind_for(data["kind"])
+        valuation.cash_entry_total = data["cash_entry_total"] if data.key?("cash_entry_total")
 
         entry ||= Entry.new(entryable: valuation)
         entry.assign_attributes(
@@ -1425,6 +1438,8 @@ class Family::DataImporter
         end
 
         entry.save!
+        # Entry monetary edits reactivate a valuation; restore its recorded precedence after saving.
+        valuation.update!(superseded_at: data["superseded_at"]) if data.key?("superseded_at")
         @created_entry_ids << entry.id if created
         increment_summary("Valuation", created ? :created : :updated)
       end
@@ -1938,7 +1953,13 @@ class Family::DataImporter
       assign_if_blank(security, :exchange_operating_mic, attributes[:exchange_operating_mic].presence&.upcase)
       assign_if_blank(security, :exchange_mic, attributes[:exchange_mic].presence)
       assign_if_blank(security, :exchange_acronym, attributes[:exchange_acronym].presence)
-      assign_if_blank(security, :country_code, attributes[:country_code].presence)
+      # A file's country fills a blank country, with the file's source (trusted
+      # when it names none); only a country a provider gave replaces a hint.
+      country = attributes[:country_code].presence
+      source = attributes[:country_source].presence_in(Security::COUNTRY_SOURCES)
+      if country && (security.country_code.blank? || (source == "provider" && security.country_hint?))
+        security.assign_country(country, source: source)
+      end
       assign_if_blank(security, :website_url, attributes[:website_url].presence)
       security.kind = security_kind_for(attributes[:kind]) if security.new_record? || security.kind.blank?
 
@@ -1962,15 +1983,18 @@ class Family::DataImporter
     end
 
     def upsert_imported_holding!(account, security, date, currency, attributes)
-      holding = account.holdings.find_or_initialize_by(security: security, date: date, currency: currency)
+      scope = account.holdings.where(security: security, date: date, currency: currency).lock
+      holding = scope.first_or_initialize
       created = holding.new_record?
+      return false if !created && attributes[:materialized] && !holding.materialized?
+
       holding.assign_attributes(attributes)
 
       begin
         Holding.transaction(requires_new: true) { holding.save! }
       rescue ActiveRecord::RecordNotUnique
-        existing = account.holdings.find_by!(security: security, date: date, currency: currency)
-        existing.update!(attributes)
+        existing = scope.first!
+        existing.update!(attributes) unless attributes[:materialized] && !existing.materialized?
         created = false
       end
 

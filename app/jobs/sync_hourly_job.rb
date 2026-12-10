@@ -11,20 +11,19 @@ class SyncHourlyJob < ApplicationJob
   def perform
     Rails.logger.info("Starting hourly sync")
     HOURLY_SYNCABLES.each do |syncable_class|
-      sync_items(syncable_class)
+      sync_items(syncable_class.active)
     end
-    BitcoinWalletAccount.linked.joins(:onchain_wallet_item)
-      .merge(OnchainWalletItem.active).find_each(&:sync_later)
+    sync_items(BitcoinWalletAccount.linked.joins(:onchain_wallet_item).merge(OnchainWalletItem.active))
     Rails.logger.info("Completed hourly sync")
   end
 
   private
 
-    def sync_items(syncable_class)
-      syncable_class.active.find_each do |item|
+    def sync_items(scope)
+      scope.find_each do |item|
         item.sync_later
       rescue => e
-        Rails.logger.error("Failed to sync #{syncable_class.name} #{item.id}: #{e.message}")
+        Rails.logger.error("Failed to sync #{item.class.name} #{item.id}: #{e.message}")
       end
     end
 end
