@@ -1477,6 +1477,24 @@ class AccountsControllerTest < ActionDispatch::IntegrationTest
     assert_select "turbo-frame[id^='valuation_'] a[data-clickable-row-target='link']", minimum: 1
   end
 
+  test "show renders a pending Bitcoin movement as a private quantity in the compact view" do
+    @user.update!(preferences: (@user.preferences || {}).merge("preview_features_enabled" => true, "transactions_compact" => true, "transactions_group_by_date" => false))
+    account = accounts(:crypto)
+    trade = Trade.new(security: securities(:aapl), qty: 0.5, price: 100, currency: "USD",
+      investment_activity_label: "Transfer", extra: { "bitcoin_wallet" => { "pending" => true } })
+    entry = account.entries.create!(name: "Received 0.5 BTC", date: Date.current, amount: 0, currency: "USD",
+      source: BitcoinWalletAccount::Processor::SOURCE, external_id: "compact_btc", entryable: trade)
+
+    get account_url(account, tab: "activity")
+
+    assert_response :success
+    assert_select "turbo-frame##{dom_id(entry)}" do
+      assert_select "a.privacy-sensitive.privacy-sensitive-interactive", text: entry.name
+      assert_select "span", text: I18n.t("trades.trade.pending")
+      assert_select "p.privacy-sensitive", text: /0\.5 AAPL/
+    end
+  end
+
   test "show groups split parents into a single split-group row in the compact flat (ungrouped) view" do
     @user.update!(preferences: (@user.preferences || {}).merge("preview_features_enabled" => true, "transactions_compact" => true, "transactions_group_by_date" => false, "show_split_grouped" => true))
     entry = create_transaction(name: "Grocery Store", amount: 100, account: @account)

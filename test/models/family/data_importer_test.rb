@@ -2095,6 +2095,7 @@ class Family::DataImporterTest < ActiveSupport::TestCase
     assert_equal "CAD", restored_trade_entry.currency
     assert_equal "EUR", restored_trade_entry.trade.currency
     assert_equal 1.25, restored_trade_entry.trade.numeric_exchange_rate
+    assert_equal "Buy", restored_trade_entry.trade.investment_activity_label
     restored_trade_entry.destroy!
     assert_empty restored.current_holdings
   end

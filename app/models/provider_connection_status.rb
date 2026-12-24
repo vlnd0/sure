@@ -13,7 +13,7 @@ class ProviderConnectionStatus
         sync_contexts = sync_contexts_for(provider[:type], items)
 
         items.map do |item|
-          new(provider, item, sync_contexts.fetch(item.id, {}), accessible_account_ids, user).to_h
+          new(provider, item, sync_contexts.fetch(item.id, {}), accessible_account_ids).to_h
         end
       end
     end
@@ -60,12 +60,11 @@ class ProviderConnectionStatus
       end
   end
 
-  def initialize(provider, item, sync_context = {}, accessible_account_ids = Set.new, viewer = nil)
+  def initialize(provider, item, sync_context = {}, accessible_account_ids = Set.new)
     @provider = provider
     @item = item
     @sync_context = sync_context
     @accessible_account_ids = accessible_account_ids
-    @viewer = viewer
   end
 
   # Expose safe connection counts and sync metadata without wallet keys or address lists.
@@ -92,7 +91,7 @@ class ProviderConnectionStatus
 
   private
 
-    attr_reader :provider, :item, :sync_context, :accessible_account_ids, :viewer
+    attr_reader :provider, :item, :sync_context, :accessible_account_ids
 
     def credentials_configured?
       item_boolean(:credentials_configured?)
@@ -188,11 +187,7 @@ class ProviderConnectionStatus
     end
 
     def visible_bitcoin_wallets
-      @visible_bitcoin_wallets ||= begin
-        wallets = item.bitcoin_wallet_accounts.includes(:account_provider)
-        wallets = wallets.where(account_id: viewer.accessible_accounts.select(:id)) if viewer
-        wallets.to_a
-      end
+      @visible_bitcoin_wallets ||= item.bitcoin_wallet_accounts.where(account_id: accessible_account_ids).includes(:account_provider).to_a
     end
 
     def linked_account_ids
@@ -258,7 +253,7 @@ class ProviderConnectionStatus
 
     def latest_completed_sync_stats
       # Item-wide on-chain stats include wallets outside the viewer's account scope.
-      return {} if viewer && provider[:key] == "onchain_wallet"
+      return {} if provider[:key] == "onchain_wallet"
 
       stats = latest_completed_sync&.sync_stats
       return stats.stringify_keys if stats.is_a?(Hash)

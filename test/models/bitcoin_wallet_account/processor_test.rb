@@ -104,6 +104,56 @@ class BitcoinWalletAccount::ProcessorTest < ActiveSupport::TestCase
     end
   end
 
+  test "disconnecting keeps the published units when a scheduled manual trade has come due" do
+    @account.entries.create!(date: Date.current.next_day, amount: 0, currency: "USD", name: "Future transfer",
+      entryable: Trade.new(security: @wallet.security, qty: "0.1", price: 10_000, currency: "USD", investment_activity_label: Trade::TRANSFER_LABEL))
+    @wallet.connect!
+    due = Date.current.next_day
+
+    travel 3.days do
+      @wallet.disconnect!
+      @account.reload
+      Balance::Materializer.new(@account, strategy: @account.balance_calculation_strategy).materialize_balances
+
+      quantities = @account.holdings.where(security: @wallet.security, date: due.., superseded: false).order(:date).pluck(:qty)
+      assert_equal [ BigDecimal("0.2") ] * 3, quantities
+      assert_equal 12, @account.reload.cash_balance
+      assert_equal 0, @account.balances.find_by!(date: due).net_market_flows
+    end
+  end
+
+  test "disconnecting adds no adjustment when the journal matches the published units" do
+    @wallet.connect!
+    assert_no_difference("Entry.count") { @wallet.disconnect! }
+  end
+
+  test "a movement skipped without a price is retried on an unchanged read" do
+    @wallet.connect!
+    date = Date.current.prev_day
+    @wallet.bitcoin_wallet_transactions.create!(txid: "b" * 64, amount_sats: 1000, occurred_at: 1.day.ago)
+    processor = BitcoinWalletAccount::Processor.new(@wallet)
+    processor.process(prepare_prices: false)
+    refute @account.entries.exists?(source: "bitcoin_wallet")
+
+    @wallet.security.prices.create!(date: date, currency: "USD", price: 9000)
+    processor.process(prepare_prices: false, movements_changed: false)
+    assert_equal date, @account.entries.find_by!(source: "bitcoin_wallet").date
+    assert_nil processor.process(prepare_prices: false, movements_changed: false)
+  end
+
+  test "lot attribution stays editable on a sale the wallet manages" do
+    @account.update!(cost_basis_method: "fifo")
+    buy, sale = [ [ Date.current.prev_day, "0.2", "Buy" ], [ Date.current, "-0.1", "Sell" ] ].map do |date, qty, label|
+      @account.entries.create!(date: date, amount: 0, currency: "USD", name: label, entryable: Trade.new(
+        security: @wallet.security, qty: qty, price: 10_000, currency: "USD", investment_activity_label: label))
+    end
+    @wallet.connect!
+
+    trade = Trade.find(sale.entryable_id)
+    assert trade.update(lot_source_entry: buy), trade.errors.full_messages.to_sentence
+    refute trade.update(lot_source_entry: nil, qty: "-0.05")
+  end
+
   test "connecting reconciles the manual holding using units on its date" do
     before_split = Date.current.prev_day
     @wallet.security.splits.create!(ex_date: Date.current, numerator: 2, denominator: 1, source: "manual")

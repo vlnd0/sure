@@ -30,6 +30,23 @@ class Account::CashAnchorTest < ActiveSupport::TestCase
     assert_equal 1100, @account.balance
   end
 
+  test "the running balance reads the daily total rather than the anchor's cash" do
+    @account.accountable.update!(subtype: "wallet")
+    @account.create_cash_anchor!
+    anchor_day = cash_entry(amount: 10, date: Date.current)
+
+    travel 1.day do
+      next_day = cash_entry(amount: 10, date: Date.current)
+      materialize
+      assert_not @account.reload.supports_trades?
+
+      balances = Account::RunningBalanceCalculator.new([ anchor_day, next_day ]).running_balances
+
+      assert_equal 1090, balances[anchor_day.id].amount
+      assert_equal 1080, balances[next_day.id].amount
+    end
+  end
+
   test "the cash value and ledger baseline use the same entries" do
     debit = cash_entry(amount: 10, date: Date.yesterday)
     calculator = Balance::ForwardCalculator.new(@account)
@@ -691,6 +708,17 @@ class Account::CashAnchorTest < ActiveSupport::TestCase
     next_sync = @account.sync_later
     refute_equal first.id, next_sync.id
     assert next_sync.pending?
+  end
+
+  test "an entry changed before the anchor during a sync gets a follow-up from its date" do
+    @account.create_cash_anchor!
+    entry = cash_entry(amount: 10, date: 2.days.ago.to_date)
+    running = @account.syncs.create!(status: "syncing")
+
+    entry.sync_account_later
+
+    assert_not running.reload.full_resync_requested?
+    assert_equal entry.date, @account.syncs.pending.sole.window_start_date
   end
 
   private

@@ -388,7 +388,7 @@ class Trade < ApplicationRecord
       return if provider_importing || new_record?
       return unless entry && entry.account
       return if entry.manual_quantity_neutral_fee?(self)
-      return unless qty_changed? || security_id_changed? || price_changed? || fee_changed? || investment_activity_label_changed? || lot_source_entry_id_changed?
+      return unless qty_changed? || security_id_changed? || price_changed? || fee_changed? || investment_activity_label_changed?
       ids = [ security_id, security_id_in_database ].compact.uniq
       dates = [ entry.date, entry.date_in_database ].compact.uniq
       return unless ids.product(dates).any? { |id, date| entry.account.provider_managed_security?(id, date: date) }

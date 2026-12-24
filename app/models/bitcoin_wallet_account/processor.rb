@@ -66,7 +66,7 @@ class BitcoinWalletAccount::Processor
         amount = wallet.quantity * price
         if !movements_changed && !wallet.pending_materialization_start_date &&
             wallet.account_provider.holdings.exists?(external_id: external_id, date: date, currency: account.currency,
-              qty: wallet.quantity, price: price, amount: amount)
+              qty: wallet.quantity, price: price, amount: amount) && !unpublished_movements?
           return
         end
 
@@ -99,6 +99,17 @@ class BitcoinWalletAccount::Processor
       account.create_cash_anchor!(cash: (0 if account.typed_balance_only?)).update!(source: CASH_ANCHOR_SOURCE)
     end
 
+    def movement_external_id(txid, reversal)
+      "bitcoin_wallet_#{wallet.id}_#{txid}#{'_reversal' if reversal}"
+    end
+
+    # A movement without a price for its date is skipped until one is available.
+    def unpublished_movements?
+      expected = wallet.bitcoin_wallet_transactions.where("present <> baseline").pluck(:txid, :baseline)
+        .map { |txid, baseline| movement_external_id(txid, baseline) }
+      (expected - account.entries.where(source: SOURCE).pluck(:external_id)).any?
+    end
+
     # Reconcile source-scoped transfers and reversals, returning the earliest changed date.
     def materialize_movements
       window = Date.current
@@ -107,8 +118,7 @@ class BitcoinWalletAccount::Processor
         carry_forward_prices: true, stored_rates_only: true)
       prices_by_date = {}
       wallet.bitcoin_wallet_transactions.find_each do |row|
-        external_id = "bitcoin_wallet_#{wallet.id}_#{row.txid}"
-        external_id += "_reversal" if row.baseline?
+        external_id = movement_external_id(row.txid, row.baseline?)
         entry = rows[external_id]
         if (row.present? && row.baseline?) || (!row.present? && !row.baseline?)
           if entry && !entry.protected_from_sync?

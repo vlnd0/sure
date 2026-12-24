@@ -13,6 +13,11 @@ class BitcoinWalletAccount::SyncLifecycleTest < ActiveSupport::TestCase
     Provider::MempoolSpace.stubs(:new).returns(@provider)
   end
 
+  test "a completed wallet read refreshes its provider connection" do
+    OnchainWalletItem.any_instance.expects(:broadcast_sync_complete).once
+    @wallet.syncs.create!.perform
+  end
+
   test "discovery checkpoints are child syncs and keep the root incomplete" do
     BitcoinWalletAccount::Discovery.any_instance.stubs(:perform).returns(false, true)
     parent = @wallet.syncs.create!

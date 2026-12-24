@@ -124,6 +124,27 @@ class BitcoinWalletAccount::PublicationLifecycleTest < ActiveSupport::TestCase
     end
   end
 
+  test "a correction after an account currency change replaces the old currency's quantity" do
+    3.times { |day| ExchangeRate.find_or_initialize_by(from_currency: "USD", to_currency: "EUR", date: Date.current + day).update!(rate: "0.5") }
+    @wallet.connect!
+    corrected = Date.current.next_day
+    travel 1.day do
+      @provider.fund(RECEIVE, 20_000_000)
+      @provider.transactions[RECEIVE] = [ bitcoin_transaction(id: "c" * 64, confirmed: false, outputs: [ [ RECEIVE, 1000 ] ]) ]
+      BitcoinWalletAccount::Syncer.new(@wallet, provider: @provider).perform
+      assert_equal BigDecimal("0.20001"), @wallet.account_provider.holdings.find_by!(date: corrected).qty
+    end
+    travel 2.days do
+      @account.reload.update!(currency: "EUR")
+      @wallet.reload
+      @provider.transactions[RECEIVE] = [ bitcoin_transaction(id: "d" * 64, confirmed: false, outputs: [ [ RECEIVE, 2000 ] ]) ]
+      BitcoinWalletAccount::Syncer.new(@wallet, provider: @provider).perform
+
+      holding = @account.holdings.preferred_on_date.find { |row| row.date == corrected && row.security_id == @wallet.security_id }
+      assert_equal [ "EUR", BigDecimal("0.2") ], [ holding.currency, holding.qty ]
+    end
+  end
+
   test "disconnect replays unpublished balance changes before detaching holdings" do
     @wallet.connect!
     original_date = Date.current.next_day

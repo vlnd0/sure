@@ -63,8 +63,9 @@ class BitcoinWalletAccount < ApplicationRecord
     Time.use_zone(Time.find_zone(family.timezone) || Time.zone) do
       with_lock do
         account.lock!
+        settled = settle_published_quantity!
         # Replay while the provider link can still distinguish snapshots from manual holdings.
-        materialize_balances! if pending_materialization_start_date
+        materialize_balances! if settled || pending_materialization_start_date
         destroy!
         account.reset_provider_adapters
       end
@@ -79,14 +80,14 @@ class BitcoinWalletAccount < ApplicationRecord
     last_synced_at.nil? || last_synced_at < 2.hours.ago
   end
 
-  def record_reconciliation!(price:)
-    recorded = account.trades.quantity_as_of(security, Date.current)
+  def record_reconciliation!(price:, quantity: self.quantity, date: Date.current)
+    recorded = account.trades.quantity_as_of(security, date)
     difference = quantity - recorded
     return if difference.zero?
 
     Account::ProviderImportAdapter.new(account).import_trade(
       security: security, quantity: difference, price: price, amount: 0, currency: account.currency,
-      date: Date.current, source: "bitcoin_wallet_reconciliation",
+      date: date, source: "bitcoin_wallet_reconciliation",
       external_id: "bitcoin_wallet_#{id}_reconciliation_#{SecureRandom.uuid}",
       name: I18n.t("bitcoin_wallet.reconciliation", locale: account.family.locale),
       activity_label: Trade::TRANSFER_LABEL, extra: { "balance_adjustment" => true }
@@ -138,7 +139,7 @@ class BitcoinWalletAccount < ApplicationRecord
   end
 
   # Publish completion after all account materialization children have finished.
-  def perform_post_sync
+  def perform_post_sync(_sync = nil)
     account.broadcast_refresh
     onchain_wallet_item.broadcast_sync_complete
   end
@@ -151,6 +152,21 @@ class BitcoinWalletAccount < ApplicationRecord
   private :connect_in_family_zone!
 
   private
+    # The journal takes over from the published position once the link is gone.
+    # A manual trade that came due since the last publication never moved that
+    # position, so offset it on its own date. Returns whether anything changed.
+    def settle_published_quantity!
+      published = account_provider&.holdings&.where(date: ..Date.current)&.order(:date)&.last
+      return false unless published
+
+      due_dates = account.entries.where(entryable: account.trades.where(security: security),
+        date: published.date.next_day..Date.current).distinct.pluck(:date).sort
+      processor = BitcoinWalletAccount::Processor.new(self)
+      [ published.date, *due_dates ].filter_map do |date|
+        record_reconciliation!(price: processor.price_on(date) || published.price, quantity: published.qty, date: date)
+      end.any?
+    end
+
     # Running reads cannot absorb source edits, and cancelling a parent stales
     # its pending reads, so a request reuses only a pending read with the same
     # parent (or none).

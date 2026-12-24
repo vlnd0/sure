@@ -1595,7 +1595,7 @@ RSpec.configure do |config|
                 type: :array,
                 items: { type: :string, format: :uuid },
                 uniqueItems: true,
-                description: "Linked account IDs accessible to the authenticated user. Counts remain connection-wide and may exceed the number of visible IDs."
+                description: "Linked account IDs accessible to the authenticated user. Counts may exceed the number of visible IDs. They cover the entire connection except for private Bitcoin wallets the user cannot access."
               }
             }
           },
@@ -1640,7 +1640,7 @@ RSpec.configure do |config|
             properties: {
               bitcoin_wallets: {
                 type: :array,
-                description: "On-chain connections only. Watch-only Bitcoin status for accessible accounts; never includes public keys or address lists.",
+                description: "On-chain connections only. Watch-only Bitcoin status for accessible accounts without public keys or address lists.",
                 items: {
                   type: :object,
                   required: %w[account_id provider_type status address_count source_count last_synced_at stale history_truncated],

@@ -2,21 +2,20 @@
 
 Sure can track wallets you hold the keys to — Bitcoin, six EVM networks,
 Solana, Polkadot and six Cosmos SDK chains (Cosmos Hub, Osmosis, Injective,
-Neutron, dYdX and Celestia) — from public addresses. The Bitcoin preview
-also accepts an account-level **extended public key** for watch-only address
-discovery. Nothing is signed, no private key or seed phrase is ever entered, and
-no API key is required for any chain.
+Neutron, dYdX and Celestia) — from public addresses. The Bitcoin preview also
+accepts an account-level **extended public key** for watch-only address discovery.
+Sure never signs transactions or asks for private keys or seed phrases.
+No chain requires an API key.
 
 This document covers where the data comes from, what needs configuring, the
 limits you will hit, and how to diagnose a wallet that looks wrong.
 
 ## What gets tracked
 
-The existing single-address flow creates accounts per asset. For an existing
-Crypto account containing several assets, the Bitcoin preview updates its BTC
-position only; see [Multi-address Bitcoin accounts](#multi-address-bitcoin-accounts).
+For an existing Crypto account containing several assets, the Bitcoin preview
+updates only its BTC position. See [Multi-address Bitcoin accounts](#multi-address-bitcoin-accounts).
 
-One Sure account is created per **asset**, per **address**, per **network**. A
+The single-address flow creates one Sure account per **asset**, per **address**, per **network**. A
 wallet holding ETH and USDC on Ethereum becomes two accounts, both Crypto
 accounts with the "wallet" subtype.
 
@@ -353,7 +352,9 @@ has tracked one cannot later be linked to another provider: its cash stays
 anchored to the date the wallet was connected, even after disconnecting.
 
 1. Choose the existing BTC position, if the account has more than one.
-2. Paste a public address, or the account-level public key (xpub / zpub).
+2. Paste a public address, or the account-level public key (xpub / zpub) of a
+   Native SegWit (`bc1q…`) account. Keys of other account types are not
+   supported; add their public addresses instead.
 3. For a key, also supply a receive address independently verified on the
    hardware wallet. On Ledger Wallet, the public key is available in the Bitcoin
    account's advanced details. Never enter a recovery phrase, xprv, zprv or
@@ -381,7 +382,10 @@ branch. Increase it, up to 1000, if the wallet generated a larger unused gap.
 Discovery checks at most 200 addresses per job, saves its cursor and continues in
 another job. After a wallet is connected, hourly syncs re-check 20 addresses past
 the last used address on each branch; the full configured gap is re-checked once
-a day. A large gap therefore costs about two address reads per gap step per day.
+a day. Discovery looks up each address once, and the balance read that follows
+looks it up again. The first scan and each daily re-check therefore cost about
+four address lookups per gap step: roughly 4000 for an unused account with a gap
+of 1000. Other hourly syncs cost about 80 per key, plus one per used address.
 Point `MEMPOOL_SPACE_URL` at a self-hosted explorer to keep these reads private
 and off the public rate limits. A wallet using addresses beyond the selected gap needs a larger gap
 or explicit manual addresses; the UI does not claim to discover other accounts.

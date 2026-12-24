@@ -144,6 +144,17 @@ class TradesControllerTest < ActionDispatch::IntegrationTest
     assert Entry.exists?(entry.id)
   end
 
+  test "a failed follow-up write rolls back the edit so a retry applies it in full" do
+    Entry.any_instance.stubs(:mark_user_modified!).raises(IOError, "follow-up failed")
+    assert_raises(IOError) { patch trade_url(@entry), params: { entry: { name: "Renamed trade" } } }
+    refute_equal "Renamed trade", @entry.reload.name
+
+    Entry.any_instance.unstub(:mark_user_modified!)
+    patch trade_url(@entry), params: { entry: { name: "Renamed trade" } }
+    assert_equal "Renamed trade", @entry.reload.name
+    assert @entry.user_modified?
+  end
+
   test "saving a wallet movement unchanged leaves a dropped movement removable" do
     wallet = build_bitcoin_wallet(status: :active, baseline_at: Time.current)
     wallet.create_account_provider!(account: wallet.account)
