@@ -822,10 +822,7 @@ class InvestmentStatement
     def shares_version
       return nil unless user
 
-      @shares_version ||= begin
-        shares = AccountShare.where(user: user)
-        "#{shares.count}-#{shares.maximum(:updated_at)&.to_f || 0}"
-      end
+      @shares_version ||= AccountShare.version_for(user)
     end
 
     # Count plus latest timestamp over the holdings the series can read, so a

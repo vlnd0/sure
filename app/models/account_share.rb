@@ -19,6 +19,12 @@ class AccountShare < ApplicationRecord
 
   scope :with_permission, ->(permission) { where(permission: permission) }
 
+  # Deleting an older share changes the count without moving the latest timestamp.
+  def self.version_for(user)
+    count, latest = where(user: user).pick(Arel.sql("COUNT(*), MAX(updated_at)"))
+    "#{count}-#{latest&.to_f}"
+  end
+
   def full_control?
     permission == "full_control"
   end
